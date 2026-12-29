@@ -1,12 +1,23 @@
 import { Stripe } from 'stripe';
+import { logEvent, sendAlert } from './log.js';
+import { MAX_DECLINES } from './order.js';
 import { GenHash, md5, safeEqual, escapeHtml, jsonForScript, toMinorUnits } from './utils.js';
+
+export { Order } from './order.js';
 
 // Stripe metadata values are limited to 500 characters.
 const META_MAX = 500;
 // A genuine /complete body is well under 1 KB.
 const MAX_BODY_BYTES = 4096;
+const MAX_EVENT_BYTES = 256 * 1024;
+// After this, the merchant has probably settled the order by hand.
+const REPORT_WITHIN_SECONDS = 7 * 24 * 60 * 60;
 const PAYMENT_PATH = '/pay';
 const COMPLETE_PATH = '/complete';
+const WEBHOOK_PATH = '/webhook';
+const WEBHOOK_EVENTS = new Set([
+  'payment_intent.succeeded', 'payment_intent.payment_failed', 'charge.refunded', 'charge.dispute.created',
+]);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 class HttpError extends Error {
@@ -14,11 +25,6 @@ class HttpError extends Error {
     super(message);
     this.status = status;
   }
-}
-
-// Structured log line. Never pass secrets, client secrets or whole error objects.
-function logEvent(level, event, details = {}) {
-  console[level](JSON.stringify({ event, ...details }));
 }
 
 // Stripe errors can carry a whole PaymentIntent, including its client secret,
@@ -30,6 +36,7 @@ function describeError(err) {
   return { type: err?.name, message: err?.message };
 }
 
+// Settings come from KV and secrets from Worker secrets (`wrangler secret put`).
 // Fails closed: any missing or inconsistent setting stops the Worker from taking payments.
 async function loadConfig(env) {
   const mode = await env.kv.get('STRIPE_MODE');
@@ -37,15 +44,19 @@ async function loadConfig(env) {
     throw new Error('KV setting STRIPE_MODE must be "test" or "live"');
   }
   const prefix = `STRIPE_${mode.toUpperCase()}`;
-  const [publicKey, secretKey, gatewayKey, currency, redirectHosts] = await Promise.all([
+  const secretKey = env[`${prefix}_SECRET`];
+  const webhookSecret = env[`${prefix}_WEBHOOK_SECRET`];
+  const gatewayKey = env.RC_PAYMENT_GATEWAY_KEY;
+  const [publicKey, currency, redirectHosts] = await Promise.all([
     env.kv.get(`${prefix}_PUBLIC`),
-    env.kv.get(`${prefix}_SECRET`),
-    env.kv.get('RC_PAYMENT_GATEWAY_KEY'),
     env.kv.get('RC_CURRENCY'),
     env.kv.get('RC_ALLOWED_REDIRECT_HOSTS'),
   ]);
-  if (!publicKey || !secretKey || !gatewayKey || !currency) {
-    throw new Error(`Missing required KV configuration (${prefix}_PUBLIC, ${prefix}_SECRET, RC_PAYMENT_GATEWAY_KEY, RC_CURRENCY)`);
+  if (!publicKey || !currency) {
+    throw new Error(`Missing required KV settings (${prefix}_PUBLIC, RC_CURRENCY)`);
+  }
+  if (!secretKey || !webhookSecret || !gatewayKey) {
+    throw new Error(`Missing required Worker secrets (${prefix}_SECRET, ${prefix}_WEBHOOK_SECRET, RC_PAYMENT_GATEWAY_KEY)`);
   }
   if (!publicKey.startsWith(`pk_${mode}_`) || !new RegExp(`^[sr]k_${mode}_`).test(secretKey)) {
     throw new Error(`Stripe keys do not match STRIPE_MODE "${mode}"`);
@@ -55,13 +66,25 @@ async function loadConfig(env) {
     throw new Error('KV setting RC_ALLOWED_REDIRECT_HOSTS must be a comma-separated list of hostnames');
   }
   return {
+    mode,
     livemode: mode === 'live',
+    webhookSecret,
     publicKey,
     gatewayKey,
     currency: currency.trim().toLowerCase(),
     redirectHosts: allowedHosts,
     stripe: new Stripe(secretKey, { httpClient: Stripe.createFetchHttpClient() }),
   };
+}
+
+// Test and live orders are kept apart, so a test payment can't affect a real one.
+function getOrder(env, config, transid) {
+  return env.ORDERS.get(env.ORDERS.idFromName(`${config.mode}:${transid}`));
+}
+
+async function checkRateLimit(request, env) {
+  const { success } = await env.RATE_LIMITER.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' });
+  if (!success) throw new HttpError(429, 'Too many requests. Please wait a minute and try again.');
 }
 
 // Only allow https redirects to an allowlisted host. `url.host` includes any
@@ -93,6 +116,7 @@ function verifyResellerClubChecksum(p, key) {
 }
 
 async function handlePaymentPage(request, env) {
+  await checkRateLimit(request, env);
   const params = new URL(request.url).searchParams;
   const p = {};
   for (const name of ['paymenttypeid', 'transid', 'userid', 'usertype', 'transactiontype', 'invoiceids',
@@ -100,7 +124,7 @@ async function handlePaymentPage(request, env) {
     p[name] = params.get(name) ?? '';
   }
 
-  if (!p.transid || !/^[a-f0-9]{32}$/i.test(p.checksum)) {
+  if (!p.transid || p.transid.length > META_MAX || !/^[a-f0-9]{32}$/i.test(p.checksum)) {
     throw new HttpError(403, 'Invalid request signature');
   }
   // The checksum joins fields with "|", so a "|" inside one would let the
@@ -132,30 +156,63 @@ async function handlePaymentPage(request, env) {
     throw new HttpError(400, 'Invalid amount');
   }
 
-  // Idempotency key ties one PaymentIntent to one signed ResellerClub request,
-  // so reloading or replaying the link doesn't create new PaymentIntents.
-  const paymentIntent = await config.stripe.paymentIntents.create({
-    amount,
-    currency: config.currency,
-    description: p.description.slice(0, 1000) || undefined,
-    // Cards only: delayed methods (e.g. bank debits) settle after the customer
-    // has left, and nothing would then report the payment to ResellerClub.
-    payment_method_types: ['card'],
-    metadata: {
-      transid: clip(p.transid),
-      userid: clip(p.userid),
-      usertype: clip(p.usertype),
-      transactiontype: clip(p.transactiontype),
-      invoiceids: clip(p.invoiceids),
-      debitnoteids: clip(p.debitnoteids),
-      rc_sellingamount: p.sellingcurrencyamount,
-      rc_accountingamount: p.accountingcurrencyamount,
-      rc_redirecturl: redirectUrl.href,
-    },
-  }, { idempotencyKey: `rc:${p.paymenttypeid}:${p.transid}:${p.checksum}`.slice(0, 255) });
+  // One transaction only ever gets one PaymentIntent. Stripe forgets idempotency
+  // keys after about a day, so that is remembered in the order record; the key
+  // only covers simultaneous first requests.
+  const order = getOrder(env, config, p.transid);
+  const checksum = p.checksum.toLowerCase();
+  let record = await order.get();
+  let paymentIntent;
+  if (!record) {
+    paymentIntent = await config.stripe.paymentIntents.create({
+      amount,
+      currency: config.currency,
+      description: p.description.slice(0, 1000) || undefined,
+      // Cards only: delayed methods (e.g. bank debits) can settle days after
+      // the customer has left the page.
+      payment_method_types: ['card'],
+      // `transid` lets webhook events find the order. The rest is for reference in the Stripe dashboard.
+      metadata: {
+        transid: p.transid,
+        userid: clip(p.userid),
+        usertype: clip(p.usertype),
+        transactiontype: clip(p.transactiontype),
+        invoiceids: clip(p.invoiceids),
+        debitnoteids: clip(p.debitnoteids),
+        rc_sellingamount: p.sellingcurrencyamount,
+        rc_accountingamount: p.accountingcurrencyamount,
+      },
+    }, { idempotencyKey: `rc:${config.mode}:${checksum}` });
+    record = await order.claim({
+      transid: p.transid,
+      checksum,
+      paymentIntentId: paymentIntent.id,
+      amount,
+      currency: config.currency,
+      sellingAmount: p.sellingcurrencyamount,
+      accountingAmount: p.accountingcurrencyamount,
+    });
+  }
+  if (record.checksum !== checksum) {
+    logEvent('error', 'transaction_changed', { transid: p.transid });
+    throw new HttpError(409, 'This transaction has changed. Please start the payment again.');
+  }
+  if (paymentIntent?.id !== record.paymentIntentId) {
+    paymentIntent = await config.stripe.paymentIntents.retrieve(record.paymentIntentId);
+  }
+  if (paymentIntent.status === 'canceled') {
+    throw new HttpError(409, 'This payment was cancelled. Please start the payment again.');
+  }
 
   const nonce = GenHash(24);
-  const pageConfig = { publishableKey: config.publicKey, clientSecret: paymentIntent.client_secret };
+  const pageConfig = {
+    publishableKey: config.publicKey,
+    clientSecret: paymentIntent.client_secret,
+    // Set when a paid order's link is opened again: the page then finishes the order instead of taking a card.
+    paidIntentId: ['succeeded', 'processing'].includes(paymentIntent.status) ? paymentIntent.id : null,
+    // Validated above for this request and also enforced by the form-action CSP directive.
+    returnUrl: redirectUrl.href,
+  };
   const displayAmount = `${escapeHtml(p.sellingcurrencyamount)} ${escapeHtml(config.currency.toUpperCase())}`;
 
   const html = `<!doctype html>
@@ -192,14 +249,16 @@ async function handlePaymentPage(request, env) {
       <script type="application/json" id="payment-config">${jsonForScript(pageConfig)}</script>
       <script nonce="${nonce}">
         const config = JSON.parse(document.getElementById('payment-config').textContent);
-        const stripe = Stripe(config.publishableKey);
-        const elements = stripe.elements({ clientSecret: config.clientSecret });
-        const paymentElement = elements.create('payment');
-        paymentElement.mount('#payment-element');
-
         const form = document.getElementById('payment-form');
         const submitButton = document.getElementById('submit');
-        let paidIntentId = null;
+        let paidIntentId = config.paidIntentId;
+        let stripe;
+        let elements;
+        if (!paidIntentId) {
+          stripe = Stripe(config.publishableKey);
+          elements = stripe.elements({ clientSecret: config.clientSecret });
+          elements.create('payment').mount('#payment-element');
+        }
 
         function showMessage(text) {
           const message = document.getElementById('payment-message');
@@ -207,8 +266,13 @@ async function handlePaymentPage(request, env) {
           message.classList.remove('d-none');
         }
 
-        form.addEventListener('submit', async (event) => {
+        form.addEventListener('submit', (event) => {
           event.preventDefault();
+          return submitOrder();
+        });
+        if (paidIntentId) submitOrder();
+
+        async function submitOrder() {
           submitButton.disabled = true;
 
           // Once the card has been confirmed, the button only finishes the order.
@@ -238,14 +302,14 @@ async function handlePaymentPage(request, env) {
 
           const redirectForm = document.createElement('form');
           redirectForm.method = 'POST';
-          redirectForm.action = result.action;
+          redirectForm.action = config.returnUrl;
           for (const [name, value] of Object.entries(result.fields)) {
             redirectForm.appendChild(createHiddenInput(name, value));
           }
 
           document.body.appendChild(redirectForm);
           redirectForm.submit();
-        });
+        }
 
         // The server verifies the payment with Stripe and builds the signed
         // ResellerClub response; the browser never decides the status.
@@ -327,6 +391,7 @@ async function readLimitedText(request, maxBytes) {
 }
 
 async function handleComplete(request, env) {
+  await checkRateLimit(request, env);
   if (!(request.headers.get('Content-Type') || '').startsWith('application/json')) {
     throw new HttpError(415, 'Unsupported content type');
   }
@@ -357,11 +422,15 @@ async function handleComplete(request, env) {
   // Proof that the caller is the browser that was handed this PaymentIntent.
   if (!safeEqual(pi.client_secret, clientSecret)) throw new HttpError(404, 'Payment not found');
 
-  const m = pi.metadata || {};
-  if (!m.transid || !m.rc_redirecturl) throw new HttpError(404, 'Payment not found');
+  // Sign only for the PaymentIntent this Worker created for the order, and only
+  // with the recorded values: Stripe metadata can be edited by others.
+  const transid = pi.metadata?.transid;
+  const order = transid ? getOrder(env, config, transid) : null;
+  const record = await order?.get();
+  if (!record || record.paymentIntentId !== pi.id) throw new HttpError(404, 'Payment not found');
 
   if (pi.livemode !== config.livemode) {
-    logEvent('error', 'livemode_mismatch', { paymentIntent: pi.id, transid: m.transid });
+    logEvent('error', 'livemode_mismatch', { paymentIntent: pi.id, transid });
     throw new HttpError(409, 'Payment could not be verified.');
   }
 
@@ -372,41 +441,98 @@ async function handleComplete(request, env) {
   }
 
   // Defense in depth: the captured payment must match what ResellerClub asked for.
-  const expectedAmount = toMinorUnits(m.rc_sellingamount, config.currency);
-  if (pi.currency !== config.currency || pi.amount !== expectedAmount || pi.amount_received !== expectedAmount) {
-    logEvent('error', 'amount_mismatch', { paymentIntent: pi.id, transid: m.transid });
+  if (pi.currency !== record.currency || pi.amount !== record.amount || pi.amount_received !== record.amount) {
+    logEvent('error', 'amount_mismatch', { paymentIntent: pi.id, transid });
     throw new HttpError(409, 'Payment could not be verified.');
   }
 
   // A PaymentIntent stays "succeeded" after a refund or dispute; only the charge shows it.
   const charge = pi.latest_charge;
   if (!charge || charge.refunded !== false || charge.amount_refunded !== 0 || charge.disputed !== false) {
-    logEvent('error', 'refunded_or_disputed', { paymentIntent: pi.id, transid: m.transid });
+    logEvent('error', 'refunded_or_disputed', { paymentIntent: pi.id, transid });
     throw new HttpError(409, 'Payment could not be verified.');
   }
 
-  const redirectUrl = validateRedirectUrl(m.rc_redirecturl, config.redirectHosts);
-  if (!redirectUrl) {
-    logEvent('error', 'redirect_not_allowed', { paymentIntent: pi.id, transid: m.transid });
-    throw new HttpError(409, 'Payment could not be verified.');
+  if (!(Date.now() / 1000 - charge.created <= REPORT_WITHIN_SECONDS)) {
+    logEvent('error', 'payment_too_old', { paymentIntent: pi.id, transid });
+    throw new HttpError(409, 'This payment is too old to finish automatically. Please contact support.');
   }
 
   const status = 'Y';
-  const rkey = GenHash(32);
-  const checksum = md5(`${m.transid}|${m.rc_sellingamount}|${m.rc_accountingamount}|${status}|${rkey}|${config.gatewayKey}`);
+  const rkey = await order.report(GenHash(32));
+  const checksum = md5(`${transid}|${record.sellingAmount}|${record.accountingAmount}|${status}|${rkey}|${config.gatewayKey}`);
 
-  logEvent('log', 'response_signed', { paymentIntent: pi.id, transid: m.transid, amount: m.rc_sellingamount, livemode: pi.livemode });
+  logEvent('log', 'response_signed', { paymentIntent: pi.id, transid, amount: record.sellingAmount, livemode: pi.livemode });
   return jsonResponse({
-    action: redirectUrl.href,
     fields: {
-      transid: m.transid,
+      transid,
       status,
       rkey,
       checksum,
-      sellingamount: m.rc_sellingamount,
-      accountingamount: m.rc_accountingamount,
+      sellingamount: record.sellingAmount,
+      accountingamount: record.accountingAmount,
     },
   });
+}
+
+// Stripe reports payments, declines, refunds and disputes here, whatever the
+// customer's browser does. ResellerClub is still only told through the browser,
+// so a payment that never gets that far raises an alert (see Order.alarm).
+async function handleWebhook(request, env) {
+  const signature = request.headers.get('Stripe-Signature');
+  if (!signature) throw new HttpError(400, 'Missing signature');
+  const payload = await readLimitedText(request, MAX_EVENT_BYTES);
+  const config = await loadConfig(env);
+
+  let event;
+  try {
+    event = await config.stripe.webhooks.constructEventAsync(payload, signature, config.webhookSecret);
+  } catch {
+    logEvent('warn', 'webhook_rejected');
+    throw new HttpError(400, 'Invalid signature');
+  }
+
+  const received = jsonResponse({ received: true });
+  const { object } = event.data;
+  const isIntent = event.type.startsWith('payment_intent.');
+  if (event.livemode !== config.livemode || !WEBHOOK_EVENTS.has(event.type)) return received;
+  const paymentIntentId = isIntent ? object.id : object.payment_intent;
+  if (!paymentIntentId) return received;
+
+  const { metadata } = isIntent ? object : await config.stripe.paymentIntents.retrieve(paymentIntentId);
+  const transid = metadata?.transid;
+  const order = transid ? getOrder(env, config, transid) : null;
+  // The Stripe account may also be used for payments that have nothing to do with this Worker.
+  if ((await order?.get())?.paymentIntentId !== paymentIntentId) return received;
+
+  const details = { transid, paymentIntent: paymentIntentId };
+  let delivered = true;
+  if (event.type === 'payment_intent.succeeded') {
+    await order.markPaid();
+  } else if (event.type === 'payment_intent.payment_failed') {
+    if (await order.addDecline(event.id) >= MAX_DECLINES) await cancelPayment(config, details);
+  } else if (event.type === 'charge.refunded') {
+    const { reportedAt } = await order.markRefunded();
+    if (reportedAt) {
+      delivered = await sendAlert(env, 'refunded_after_report',
+        'A payment was refunded after ResellerClub was told it was paid. Reverse it in ResellerClub too.', details);
+    }
+  } else {
+    delivered = await sendAlert(env, 'payment_disputed', 'A customer disputed a payment.', details);
+  }
+  // An error makes Stripe send the event again later.
+  if (!delivered) throw new HttpError(503, 'Alert could not be delivered');
+  return received;
+}
+
+async function cancelPayment(config, details) {
+  try {
+    await config.stripe.paymentIntents.cancel(details.paymentIntent);
+    logEvent('warn', 'cancelled_after_declines', details);
+  } catch (err) {
+    // It has just been paid or is already cancelled.
+    if (err?.code !== 'payment_intent_unexpected_state') throw err;
+  }
 }
 
 function commonHeaders() {
@@ -446,6 +572,9 @@ export default {
       }
       if (request.method === 'POST' && url.pathname === COMPLETE_PATH) {
         return await handleComplete(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === WEBHOOK_PATH) {
+        return await handleWebhook(request, env);
       }
       return new Response('Not found', { status: 404, headers: commonHeaders() });
     } catch (err) {

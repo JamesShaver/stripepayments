@@ -15,7 +15,7 @@
     "wrangler": "^4.152.0"
   },
   "version": "2.0.2",
-  "description": "This repository demonstrates how to integrate Stripe Payments with Cloudflare Workers using KV storage for securely managing keys, and submitting transactions to Resellerclub. It includes both the front-end (payment form with Stripe Elements) and back-end logic (payment intent creation, checksum generation, and form submission).",
+  "description": "This repository demonstrates how to integrate Stripe Payments with Cloudflare Workers using KV storage for settings and Worker secrets for keys, and submitting transactions to Resellerclub. It includes both the front-end (payment form with Stripe Elements) and back-end logic (payment intent creation, checksum generation, and form submission).",
   "main": "worker.js",
   "keywords": [
     "Resellerclub",

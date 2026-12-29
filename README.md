@@ -1,7 +1,7 @@
 <h1 id="resellerclub-and-stripe-gateway-integration-with-cloudflare-workers">Resellerclub and Stripe Gateway Integration
     with Cloudflare Workers</h1>
 <p>This repository demonstrates how to integrate <strong>Stripe Payments</strong> with <strong>Cloudflare
-        Workers</strong> using <strong>KV storage</strong> for securely managing keys, and submitting transactions to
+        Workers</strong> using <strong>KV storage</strong> for settings and <strong>Worker secrets</strong> for keys, and submitting transactions to
     <strong>Resellerclub</strong>. It includes both the front-end (payment form with Stripe Elements) and back-end logic
     (payment intent creation, checksum generation, and form submission).</p>
 <h2 id="features">Features</h2>
@@ -44,38 +44,41 @@
         </p>
     </li>
     <li>
-        <p>Modify the <code>wrangler.toml</code> file to match your Cloudflare Worker project settings. Here&#39;s an
-            example:</p>
+        <p>Create a KV namespace with <code>wrangler kv namespace create kv</code>, and put its ID in the included
+            <code>wrangler.toml</code> under <code>[[kv_namespaces]]</code>. Keep the rest of that file: the Worker needs
+            its Durable Object and rate limit sections.</p>
     </li>
 </ol>
-<pre>
-name = "stripe-cloudflare-worker"
-type = "javascript"
-account_id = "your-cloudflare-account-id"
-workers_dev = true
-kv_namespaces = [
-  { 
-    binding = "kv", id = "your-kv-namespace-id" 
-  }
-]
-</pre>
-<ol>
-    <li>Add the necessary KV storage entries to your Cloudflare KV namespace. These entries will be used for securely
-        storing Stripe API keys and your payment gateway key:</li>
-</ol>
-<p>
+<h4 id="settings-and-secrets">Settings and secrets</h4>
+<p>Settings are stored in KV:</p>
 <pre>wrangler kv key put --binding=kv --remote STRIPE_MODE "test"
 wrangler kv key put --binding=kv --remote STRIPE_TEST_PUBLIC "your-stripe-public-key"
-wrangler kv key put --binding=kv --remote STRIPE_TEST_SECRET "your-stripe-secret-key"
-wrangler kv key put --binding=kv --remote RC_PAYMENT_GATEWAY_KEY "your-resellerclub-payment-gateway-key"
 wrangler kv key put --binding=kv --remote RC_CURRENCY "usd"
 wrangler kv key put --binding=kv --remote RC_ALLOWED_REDIRECT_HOSTS "your-control-panel-domain.com"</pre>
-</p>
+<p>Secrets are stored as Worker secrets, never in KV. Each command asks for the value, so it doesn&#39;t end up in your
+    shell history:</p>
+<pre>wrangler secret put STRIPE_TEST_SECRET
+wrangler secret put STRIPE_TEST_WEBHOOK_SECRET
+wrangler secret put RC_PAYMENT_GATEWAY_KEY
+wrangler secret put ALERT_WEBHOOK_URL   # optional</pre>
+<p>For <code>STRIPE_TEST_SECRET</code>, use a Stripe <a href="https://docs.stripe.com/keys#create-restricted-api-key">restricted
+    key</a> with only <strong>PaymentIntents: Write</strong> and <strong>Charges: Read</strong>.</p>
 <h3 id="3-deploy-the-cloudflare-worker">3. Deploy the Cloudflare Worker</h3>
 <p>Once you&#39;ve configured the KV storage and set up your <code>wrangler.toml</code>, you can deploy the worker:</p>
 <p><code>wrangler deploy</code></p>
 <p>This will deploy your Worker to Cloudflare. Make sure to copy the deployed URL, as you will use it in the next steps.
 </p>
+<h4 id="stripe-webhook">Set up the Stripe webhook</h4>
+<p>The webhook is how the Worker learns about payments, declines, refunds and disputes. The Worker refuses to take payments
+    until its secret is set.</p>
+<ol>
+    <li>In the Stripe dashboard, add a webhook endpoint for <code>https://your-worker-address/webhook</code>. Use the same
+        mode, test or live, as <code>STRIPE_MODE</code>, and choose snapshot events if asked.</li>
+    <li>Select these events: <code>payment_intent.succeeded</code>, <code>payment_intent.payment_failed</code>,
+        <code>charge.refunded</code> and <code>charge.dispute.created</code>.</li>
+    <li>Store the endpoint&#39;s signing secret (<code>whsec_...</code>) with
+        <code>wrangler secret put STRIPE_TEST_WEBHOOK_SECRET</code>.</li>
+</ol>
 <h3 id="4-test-integration-with-resellerclub">4. Test Integration with Resellerclub</h3>
 <p>You can now test the payment flow in <strong>Resellerclub</strong> by integrating your Worker into the Resellerclub
     platform.</p>
@@ -151,18 +154,37 @@ routes = [
 
 
 <h2 id="configuration">Configuration</h2>
-<p>Make sure the following environment variables are correctly set in <strong>KV Storage</strong>:</p>
+<p>Settings, in KV storage. All are required:</p>
 <ul>
-    <li><code>STRIPE_MODE</code> (required): <code>test</code> or <code>live</code>. The Worker refuses to run if the Stripe
-        keys don&#39;t match, and never reports a test payment as real while in <code>live</code> mode. Do not offer the
-        gateway to real customers in <code>test</code> mode.</li>
-    <li><code>STRIPE_TEST_PUBLIC</code> and <code>STRIPE_TEST_SECRET</code>: Your Stripe test keys, used in <code>test</code> mode.</li>
-    <li><code>STRIPE_LIVE_PUBLIC</code> and <code>STRIPE_LIVE_SECRET</code>: Your Stripe live keys, used in <code>live</code> mode.</li>
+    <li><code>STRIPE_MODE</code>: <code>test</code> or <code>live</code>. The Worker refuses to run if the Stripe keys don&#39;t match, and
+        never reports a test payment as real while in <code>live</code> mode. Do not offer the gateway to real customers in
+        <code>test</code> mode.</li>
+    <li><code>STRIPE_TEST_PUBLIC</code>: Your Stripe public key.</li>
+    <li><code>RC_CURRENCY</code>: The ISO currency code your Resellerclub selling amounts are in (e.g. <code>usd</code>). Resellerclub does
+        not sign the currency, so only offer this gateway for that one currency.</li>
+    <li><code>RC_ALLOWED_REDIRECT_HOSTS</code>: Comma-separated hostnames Resellerclub may redirect back to (your control panel / brand
+        domain), without <code>https://</code>. Include the port if it isn&#39;t 443.</li>
+</ul>
+<p>Secrets, set with <code>wrangler secret put</code>:</p>
+<ul>
+    <li><code>STRIPE_TEST_SECRET</code>: Your Stripe secret or restricted key.</li>
+    <li><code>STRIPE_TEST_WEBHOOK_SECRET</code>: The signing secret of your Stripe webhook endpoint.</li>
     <li><code>RC_PAYMENT_GATEWAY_KEY</code>: The Resellerclub payment gateway key.</li>
-    <li><code>RC_CURRENCY</code> (required): The ISO currency code your Resellerclub selling amounts are in (e.g. <code>usd</code>).
-        Resellerclub does not sign the currency, so the Worker pins it here and rejects requests for any other currency.</li>
-    <li><code>RC_ALLOWED_REDIRECT_HOSTS</code> (required): Comma-separated hostnames Resellerclub may redirect back to
-        (your control panel / brand domain), without <code>https://</code>. Include the port if it isn&#39;t 443.</li>
+    <li><code>ALERT_WEBHOOK_URL</code>: (optional, recommended): A Slack-compatible incoming webhook URL that receives alerts. Alerts are always
+        written to the Worker logs too.</li>
+</ul>
+<p>In <code>live</code> mode, the three Stripe values are read from <code>STRIPE_LIVE_PUBLIC</code>,
+    <code>STRIPE_LIVE_SECRET</code> and <code>STRIPE_LIVE_WEBHOOK_SECRET</code> instead.</p>
+<h2 id="alerts">Alerts</h2>
+<p>Resellerclub is told about a payment by the customer&#39;s browser, so some situations need you to act:</p>
+<ul>
+    <li><code>paid_not_reported</code>: A customer paid but didn&#39;t return to Resellerclub within 15 minutes. Ask them to
+        reopen their payment link within 7 days, which finishes the order without charging them again. Or approve that same
+        transaction in Resellerclub yourself, or refund it. Don&#39;t add the funds separately: the customer could still
+        finish the order and be credited twice.</li>
+    <li><code>refunded_after_report</code>: A payment was refunded after Resellerclub was told it was paid. Reverse it in
+        Resellerclub too.</li>
+    <li><code>payment_disputed</code>: A customer disputed a payment.</li>
 </ul>
 <h2 id="security">Security</h2>
 <ul>
@@ -170,6 +192,9 @@ routes = [
     <li>Payment status is never trusted from the browser. After payment, the Worker retrieves the PaymentIntent from Stripe,
         confirms it succeeded for the expected amount and currency, and only then generates the response checksum.</li>
     <li>Refunded and disputed payments are never reported as paid.</li>
+    <li>Each Resellerclub transaction has one payment, recorded in a Durable Object. Reopening a link never charges twice.</li>
+    <li>Requests are rate limited per IP address, and a payment is cancelled after 10 declined attempts. Also review your
+        <a href="https://dashboard.stripe.com/settings/radar">Stripe Radar rules</a> to block card testing.</li>
     <li>Only card payments are accepted, because they complete on the page.</li>
 </ul>
 <h2 id="troubleshooting">Troubleshooting</h2>
@@ -184,6 +209,7 @@ routes = [
 <h3 id="debugging">Debugging</h3>
 <ul>
     <li>Run <code>npm test</code> to run the tests. They use a mocked Stripe API and need no keys.</li>
+    <li>For <code>wrangler dev</code>, put test secrets in a <code>.dev.vars</code> file, which git ignores.</li>
     <li>Use <code>wrangler dev</code> for local testing and debugging.</li>
     <li>Use the Cloudflare dashboard&#39;s <strong>Worker Logs</strong> feature to view logs in real time if issues
         arise in production.</li>

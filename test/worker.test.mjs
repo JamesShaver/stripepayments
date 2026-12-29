@@ -4,11 +4,17 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import { inspect } from 'node:util';
-import worker from '../src/worker.js';
-import { toMinorUnits } from '../src/utils.js';
+import Stripe from 'stripe';
+import './cloudflare-stub.mjs';
+
+// Loaded dynamically so that the stub is in place first.
+const { default: worker, Order } = await import('../src/worker.js');
+const { toMinorUnits } = await import('../src/utils.js');
 
 const GATEWAY_KEY = 'gateway_key_fake';
 const SECRET = 'pi_abc_secret_xyz';
+const WEBHOOK_SECRET = 'whsec_fake';
+const ALERT_URL = 'https://alerts.test/hook';
 const SIGNED = ['paymenttypeid', 'transid', 'userid', 'usertype', 'transactiontype', 'invoiceids',
   'debitnoteids', 'description', 'sellingcurrencyamount', 'accountingcurrencyamount'];
 const ORDER = {
@@ -23,9 +29,17 @@ let stripeCalls;
 let stripeReply;
 let kvReads;
 let logs;
+let objects;
+let alerts;
+let alertStatus;
+let rateLimited;
 
 globalThis.fetch = async (url, init) => {
-  stripeCalls.push({ url: String(url), body: new URLSearchParams(String(init.body || '')) });
+  if (String(url) === ALERT_URL) {
+    alerts.push(JSON.parse(init.body).text);
+    return new Response('', { status: alertStatus });
+  }
+  stripeCalls.push({ method: init.method, url: String(url), body: new URLSearchParams(String(init.body || '')) });
   const [status, body] = stripeReply();
   return new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json', 'request-id': 'req_1' },
@@ -37,27 +51,71 @@ for (const level of ['log', 'warn', 'error']) {
 }
 
 function makeEnv(overrides = {}) {
-  const data = {
+  const settings = {
     STRIPE_MODE: 'test',
     STRIPE_TEST_PUBLIC: 'pk_test_fake',
-    STRIPE_TEST_SECRET: 'sk_test_fake',
-    RC_PAYMENT_GATEWAY_KEY: GATEWAY_KEY,
     RC_CURRENCY: 'usd',
     RC_ALLOWED_REDIRECT_HOSTS: 'rc.example',
-    ...overrides,
   };
-  return { kv: { get: async (key) => { kvReads++; return data[key] ?? null; } } };
+  const secrets = {
+    STRIPE_TEST_SECRET: 'sk_test_fake',
+    STRIPE_TEST_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    RC_PAYMENT_GATEWAY_KEY: GATEWAY_KEY,
+  };
+  for (const [key, value] of Object.entries(overrides)) {
+    (/_SECRET$|_KEY$|^ALERT_/.test(key) ? secrets : settings)[key] = value;
+  }
+  const env = {
+    ...secrets,
+    kv: { get: async (key) => { kvReads++; return settings[key] ?? null; } },
+    RATE_LIMITER: { limit: async () => ({ success: !rateLimited }) },
+    ORDERS: {
+      idFromName: (name) => name,
+      get: (name) => {
+        objects[name] ??= { data: {}, alarm: null };
+        const saved = objects[name];
+        const storage = {
+          get: async (key) => structuredClone(saved.data[key]),
+          put: async (key, value) => { saved.data[key] = structuredClone(value); },
+          setAlarm: async (time) => { saved.alarm = time; },
+          deleteAlarm: async () => { saved.alarm = null; },
+        };
+        // Cloudflare delivers no other request while storage is being used. Running calls one at a time models that.
+        const target = new Order({ storage }, env);
+        return new Proxy(target, {
+          get: (_, method) => (method === 'then' ? undefined : (...args) => {
+            const call = (saved.queue ?? Promise.resolve()).then(() => target[method](...args));
+            saved.queue = call.catch(() => {});
+            return call;
+          }),
+        });
+      },
+    },
+  };
+  return env;
+}
+
+// The record of the default order, as stored by the Worker.
+const saved = (mode = 'test') => objects[`${mode}:T100`];
+
+function saveOrder(mode = 'test') {
+  objects[`${mode}:T100`] = {
+    alarm: null,
+    data: {
+      order: {
+        transid: 'T100', checksum: 'c'.repeat(32), paymentIntentId: 'pi_abc', amount: 10000, currency: 'usd',
+        sellingAmount: '100.00', accountingAmount: '90.00',
+      },
+    },
+  };
 }
 
 function makeIntent(overrides = {}) {
   return {
     id: 'pi_abc', object: 'payment_intent', client_secret: SECRET, status: 'succeeded', livemode: false,
     currency: 'usd', amount: 10000, amount_received: 10000,
-    latest_charge: { id: 'ch_1', object: 'charge', refunded: false, amount_refunded: 0, disputed: false },
-    metadata: {
-      transid: 'T100', rc_sellingamount: '100.00', rc_accountingamount: '90.00',
-      rc_redirecturl: 'https://rc.example/cb',
-    },
+    latest_charge: { id: 'ch_1', object: 'charge', refunded: false, amount_refunded: 0, disputed: false, created: Math.floor(Date.now() / 1000) },
+    metadata: { transid: 'T100' },
     ...overrides,
   };
 }
@@ -86,6 +144,14 @@ function complete({ env = makeEnv(), body, headers = {} } = {}) {
   }), env);
 }
 
+async function webhook(type, object, { env = makeEnv(), id = 'evt_1', livemode = false, secret = WEBHOOK_SECRET } = {}) {
+  const payload = JSON.stringify({ id, object: 'event', type, livemode, data: { object } });
+  const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret });
+  return worker.fetch(new Request('https://pay.test/webhook', {
+    method: 'POST', headers: { 'stripe-signature': signature }, body: payload,
+  }), env);
+}
+
 async function assertNotSigned(response, status) {
   const text = await response.text();
   assert.equal(response.status, status, text);
@@ -97,6 +163,10 @@ beforeEach(() => {
   kvReads = 0;
   logs = [];
   stripeReply = () => [200, makeIntent()];
+  objects = {};
+  alerts = [];
+  alertStatus = 200;
+  rateLimited = false;
 });
 
 // --- Normal flow ---
@@ -110,10 +180,10 @@ test('a valid link serves the payment page for the right amount', async () => {
 });
 
 test('a completed payment returns a correctly signed response', async () => {
+  saveOrder();
   const response = await complete();
   assert.equal(response.status, 200);
-  const { action, fields } = await response.json();
-  assert.equal(action, 'https://rc.example/cb');
+  const { fields } = await response.json();
   assert.equal(fields.status, 'Y');
   assert.equal(fields.checksum, md5(`T100|100.00|90.00|Y|${fields.rkey}|${GATEWAY_KEY}`));
 });
@@ -125,6 +195,7 @@ test('a changed amount or missing checksum is rejected', async () => {
 });
 
 test('unpaid, underpaid and wrong-currency payments are not signed', async () => {
+  saveOrder();
   for (const change of [
     { status: 'processing' }, { status: 'requires_payment_method' },
     { amount_received: 1 }, { amount: 1 }, { currency: 'jpy' },
@@ -147,10 +218,12 @@ test('page output is escaped', async () => {
 // --- test and live mode ---
 
 test('a payment from the other Stripe mode is not signed', async () => {
+  saveOrder();
+  saveOrder('live');
   stripeReply = () => [200, makeIntent({ livemode: true })];
   await assertNotSigned(await complete(), 409);
 
-  const env = makeEnv({ STRIPE_MODE: 'live', STRIPE_LIVE_PUBLIC: 'pk_live_fake', STRIPE_LIVE_SECRET: 'rk_live_fake' });
+  const env = makeEnv({ STRIPE_MODE: 'live', STRIPE_LIVE_PUBLIC: 'pk_live_fake', STRIPE_LIVE_SECRET: 'rk_live_fake', STRIPE_LIVE_WEBHOOK_SECRET: 'whsec_live' });
   assert.equal((await complete({ env })).status, 200);
   stripeReply = () => [200, makeIntent({ livemode: false })];
   await assertNotSigned(await complete({ env }), 409);
@@ -161,9 +234,12 @@ test('a missing mode or mismatched keys stop the Worker', async () => {
     { STRIPE_MODE: null },
     { STRIPE_MODE: 'production' },
     { STRIPE_MODE: 'live' },
-    { STRIPE_MODE: 'live', STRIPE_LIVE_PUBLIC: 'pk_test_x', STRIPE_LIVE_SECRET: 'sk_test_x' },
+    { STRIPE_MODE: 'live', STRIPE_LIVE_PUBLIC: 'pk_test_x', STRIPE_LIVE_SECRET: 'sk_test_x', STRIPE_LIVE_WEBHOOK_SECRET: 'whsec_live' },
     { STRIPE_TEST_SECRET: 'sk_live_x' },
     { STRIPE_TEST_PUBLIC: 'pk_live_x' },
+    { STRIPE_TEST_SECRET: undefined },
+    { STRIPE_TEST_WEBHOOK_SECRET: undefined },
+    { RC_PAYMENT_GATEWAY_KEY: undefined },
   ]) {
     assert.equal((await pay({}, makeEnv(overrides))).status, 500, JSON.stringify(overrides));
   }
@@ -173,6 +249,7 @@ test('a missing mode or mismatched keys stop the Worker', async () => {
 // --- refunds and disputes ---
 
 test('refunded, part-refunded and disputed payments are not signed', async () => {
+  saveOrder();
   const charge = makeIntent().latest_charge;
   for (const latest_charge of [
     { ...charge, refunded: true, amount_refunded: 10000 },
@@ -197,7 +274,8 @@ test('only card payments are offered', async () => {
 });
 
 // Runs the page's own script against a minimal fake DOM.
-async function runPage({ confirm, replies }) {
+async function runPage({ confirm, replies, intent = { status: 'requires_payment_method' } }) {
+  stripeReply = () => [200, makeIntent(intent)];
   const html = await (await pay()).text();
   const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
   const configJson = html.match(/id="payment-config">([\s\S]*?)<\/script>/)[1];
@@ -234,7 +312,7 @@ async function runPage({ confirm, replies }) {
 }
 
 const paid = () => ({ paymentIntent: { id: 'pi_abc', status: 'succeeded' } });
-const signedReply = [200, { action: 'https://rc.example/cb', fields: { transid: 'T100', status: 'Y' } }];
+const signedReply = [200, { fields: { transid: 'T100', status: 'Y' } }];
 
 test('the page retries a temporary failure by itself', async () => {
   const page = await runPage({ confirm: paid, replies: [[503, { error: 'later' }], [0], signedReply] });
@@ -297,12 +375,6 @@ test('only listed hosts and ports are accepted', async () => {
   const env = makeEnv({ RC_ALLOWED_REDIRECT_HOSTS: 'other.example, RC.example:8443' });
   assert.equal((await pay({ unsigned: { redirecturl: 'https://rc.example:8443/x' } }, env)).status, 200);
   assert.equal((await pay({}, env)).status, 400);
-});
-
-test('the redirect is checked again before signing', async () => {
-  const metadata = { ...makeIntent().metadata, rc_redirecturl: 'https://evil.test/' };
-  stripeReply = () => [200, makeIntent({ metadata })];
-  await assertNotSigned(await complete(), 409);
 });
 
 // --- request fields ---
@@ -372,20 +444,24 @@ test('rejected checksums and signed responses are logged', async () => {
   await pay({ unsigned: { sellingcurrencyamount: '1.00' } });
   assert.match(inspect(logs), /checksum_rejected/);
   logs = [];
+  saveOrder();
   await complete();
   assert.match(inspect(logs), /response_signed/);
 });
 
 test('logs never contain secrets', async () => {
+  saveOrder();
   stripeReply = () => [400, { error: { type: 'invalid_request_error', message: SECRET, payment_intent: makeIntent() } }];
   await pay();
   await complete();
   stripeReply = () => [200, makeIntent()];
   await complete();
   await pay({}, makeEnv({ STRIPE_TEST_SECRET: 'sk_live_fake' }));
+  alertStatus = 500;
+  await webhook('charge.dispute.created', { payment_intent: 'pi_abc' }, { env: makeEnv({ ALERT_WEBHOOK_URL: ALERT_URL }) });
   const output = inspect(logs, { depth: 10 });
   assert.ok(logs.length >= 4);
-  for (const secret of [SECRET, GATEWAY_KEY, 'sk_test_fake', 'sk_live_fake']) {
+  for (const secret of [SECRET, GATEWAY_KEY, WEBHOOK_SECRET, ALERT_URL, 'sk_test_fake', 'sk_live_fake']) {
     assert.ok(!output.includes(secret), secret);
   }
 });
@@ -405,5 +481,196 @@ test('the payment page is only served at /pay', async () => {
   for (const path of ['/', '/any/path', '/pay/x', '/complete']) {
     assert.equal((await pay({ base: `https://pay.test${path}` })).status, 404, path);
   }
+  assert.equal(stripeCalls.length, 0);
+});
+
+// --- One payment per transaction ---
+
+const unpaid = { status: 'requires_payment_method' };
+
+test('reopening a link reuses the same payment', async () => {
+  stripeReply = () => [200, makeIntent(unpaid)];
+  await pay();
+  await pay();
+  assert.deepEqual(stripeCalls.map((c) => c.method), ['POST', 'GET']);
+  assert.match(stripeCalls[1].url, /payment_intents\/pi_abc$/);
+});
+
+test('simultaneous first requests end up on one payment', async () => {
+  let created = 0;
+  stripeReply = () => {
+    const last = stripeCalls.at(-1);
+    const id = last.method === 'POST' ? `pi_${++created}` : last.url.split('/').at(-1);
+    return [200, makeIntent({ ...unpaid, id, client_secret: `${id}_secret_x` })];
+  };
+  const pages = await Promise.all([pay(), pay()].map(async (r) => (await r).text()));
+  const [first, second] = pages.map((html) => html.match(/pi_\d_secret_x/)[0]);
+  assert.equal(first, second);
+});
+
+test('a transaction whose signed details changed is refused', async () => {
+  await pay();
+  assert.equal((await pay({ order: { sellingcurrencyamount: '50.00' } })).status, 409);
+  assert.equal((await pay()).status, 200);
+});
+
+test('a cancelled payment is not offered again', async () => {
+  stripeReply = () => [200, makeIntent({ status: 'canceled' })];
+  assert.equal((await pay()).status, 409);
+});
+
+test('each opening returns to its own validated URL', async () => {
+  assert.match(await (await pay()).text(), /"returnUrl":"https:\/\/rc\.example\/cb"/);
+  const other = await pay({ unsigned: { redirecturl: 'https://rc.example/other' } });
+  assert.equal(other.status, 200);
+  assert.match(await other.text(), /"returnUrl":"https:\/\/rc\.example\/other"/);
+});
+
+test('reopening a paid link finishes the order without asking for a card', async () => {
+  const page = await runPage({ intent: {}, confirm: () => assert.fail('must not confirm'), replies: [signedReply] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(page.confirms, 0);
+  assert.equal(page.submitted?.action, 'https://rc.example/cb');
+});
+
+// --- Signing ---
+
+test('repeated requests get the identical signed response', async () => {
+  saveOrder();
+  const [a, b, c] = await Promise.all([complete(), complete(), complete()]);
+  const first = await a.json();
+  assert.deepEqual(await b.json(), first);
+  assert.deepEqual(await c.json(), first);
+});
+
+test('a payment this Worker did not create is not signed', async () => {
+  await assertNotSigned(await complete(), 404);
+  saveOrder();
+  saved().data.order.paymentIntentId = 'pi_other';
+  await assertNotSigned(await complete(), 404);
+  stripeReply = () => [200, makeIntent({ metadata: {} })];
+  await assertNotSigned(await complete(), 404);
+});
+
+test('a payment older than seven days is not signed', async () => {
+  saveOrder();
+  const day = 24 * 60 * 60;
+  const paidAgo = (seconds) => ({
+    latest_charge: { ...makeIntent().latest_charge, created: Math.floor(Date.now() / 1000) - seconds },
+  });
+  stripeReply = () => [200, makeIntent(paidAgo(8 * day))];
+  await assertNotSigned(await complete(), 409);
+  stripeReply = () => [200, makeIntent({ latest_charge: { ...makeIntent().latest_charge, created: undefined } })];
+  await assertNotSigned(await complete(), 409);
+  stripeReply = () => [200, makeIntent(paidAgo(6 * day))];
+  assert.equal((await complete()).status, 200);
+});
+
+// --- Webhook and alerts ---
+
+const alertEnv = () => makeEnv({ ALERT_WEBHOOK_URL: ALERT_URL });
+const fireAlarm = (env) => env.ORDERS.get('test:T100').alarm();
+
+test('webhook events with a bad or missing signature are rejected', async () => {
+  saveOrder();
+  assert.equal((await webhook('payment_intent.succeeded', makeIntent(), { secret: 'whsec_wrong' })).status, 400);
+  const unsigned = new Request('https://pay.test/webhook', { method: 'POST', body: '{}' });
+  assert.equal((await worker.fetch(unsigned, makeEnv())).status, 400);
+  assert.equal(saved().data.order.paidAt, undefined);
+});
+
+test('a paid order that is never reported raises an alert', async () => {
+  saveOrder();
+  const env = alertEnv();
+  assert.equal((await webhook('payment_intent.succeeded', makeIntent(), { env })).status, 200);
+  const { alarm } = saved();
+  assert.ok(alarm > Date.now() + 14 * 60 * 1000);
+
+  await webhook('payment_intent.succeeded', makeIntent(), { env });
+  assert.equal(saved().alarm, alarm, 'a repeated event must not postpone the alert');
+
+  await fireAlarm(env);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /T100/);
+  assert.match(inspect(logs), /paid_not_reported/);
+
+  alertStatus = 500;
+  await assert.rejects(fireAlarm(env), 'a failed delivery must be retried');
+});
+
+test('a reported or refunded order raises no unreported-payment alert', async () => {
+  for (const finish of [
+    () => complete(),
+    () => webhook('charge.refunded', { payment_intent: 'pi_abc' }),
+  ]) {
+    for (const finishFirst of [true, false]) {
+      saveOrder();
+      if (finishFirst) await finish();
+      await webhook('payment_intent.succeeded', makeIntent());
+      if (!finishFirst) await finish();
+      assert.equal(saved().alarm, null);
+      const env = alertEnv();
+      await fireAlarm(env);
+      assert.equal(alerts.length, 0);
+    }
+  }
+});
+
+test('refunds after reporting and all disputes raise an alert', async () => {
+  saveOrder();
+  const env = alertEnv();
+  await webhook('charge.refunded', { payment_intent: 'pi_abc' }, { env });
+  assert.equal(alerts.length, 0);
+
+  saveOrder();
+  await complete({ env });
+  await webhook('charge.refunded', { payment_intent: 'pi_abc' }, { env });
+  assert.match(alerts[0], /refunded/);
+  await webhook('charge.dispute.created', { payment_intent: 'pi_abc' }, { env });
+  assert.match(alerts[1], /disputed/);
+
+  alertStatus = 500;
+  const failed = await webhook('charge.dispute.created', { payment_intent: 'pi_abc' }, { env });
+  assert.equal(failed.status, 503, 'Stripe must send the event again');
+});
+
+test('events for other payments or the other mode are ignored', async () => {
+  saveOrder();
+  const env = alertEnv();
+  const other = makeIntent({ id: 'pi_other' });
+  stripeReply = () => [200, other];
+  for (const response of [
+    await webhook('payment_intent.succeeded', other, { env }),
+    await webhook('payment_intent.succeeded', makeIntent({ metadata: {} }), { env }),
+    await webhook('payment_intent.succeeded', makeIntent(), { env, livemode: true }),
+    await webhook('charge.dispute.created', { payment_intent: 'pi_other' }, { env }),
+    await webhook('charge.dispute.created', { payment_intent: null }, { env }),
+    await webhook('customer.created', { id: 'cus_1' }, { env }),
+  ]) assert.equal(response.status, 200);
+  assert.equal(saved().alarm, null);
+  assert.equal(alerts.length, 0);
+});
+
+test('a payment is cancelled after ten declines, counting each event once', async () => {
+  saveOrder();
+  const cancels = () => stripeCalls.filter((c) => c.url.endsWith('/pi_abc/cancel')).length;
+  const decline = (id) => webhook('payment_intent.payment_failed', makeIntent(), { id });
+  for (let i = 0; i < 9; i++) await decline(`evt_${i}`);
+  await decline('evt_0');
+  assert.equal(cancels(), 0);
+  await decline('evt_9');
+  assert.equal(cancels(), 1);
+
+  stripeReply = () => [400, { error: { type: 'invalid_request_error', code: 'payment_intent_unexpected_state' } }];
+  assert.equal((await decline('evt_10')).status, 200);
+});
+
+// --- Rate limiting ---
+
+test('rate-limited requests are refused before using KV or Stripe', async () => {
+  rateLimited = true;
+  assert.equal((await pay()).status, 429);
+  await assertNotSigned(await complete(), 429);
+  assert.equal(kvReads, 0);
   assert.equal(stripeCalls.length, 0);
 });

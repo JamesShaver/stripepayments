@@ -68,9 +68,39 @@ compatibility_flags = [ "nodejs_compat" ]
 
 # Bind a KV Namespace. Use KV as persistent storage for small key-value pairs.
 # Docs: https://developers.cloudflare.com/workers/wrangler/configuration/#kv-namespaces
+# Settings only. Secrets belong in Worker secrets, see README.md.
 [[kv_namespaces]]
 binding = "kv"
 id = "54880e7f529148cb806d004a1d134e0f"
+
+# One Durable Object per ResellerClub transaction (src/order.js). Deleting this
+# class deletes the records that prevent customers from being charged twice.
+[[durable_objects.bindings]]
+name = "ORDERS"
+class_name = "Order"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Order"]
+
+# Requests per customer IP address, for /pay and /complete. Counted separately in
+# each Cloudflare location, so this slows abuse down rather than being an exact cap.
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 30
+period = 60
+
+# Keeps the Worker's own log lines, including payment alerts. Invocation logs are
+# off because they would record signed payment links.
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = false
 
 
 # Bind an mTLS certificate. Use to present a client certificate when communicating with another service.

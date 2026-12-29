@@ -6,15 +6,22 @@ Security hardening. **This release has breaking changes: follow the upgrade step
 
 ### Upgrade steps
 
-1. Set the new required `STRIPE_MODE` setting to `test` or `live`:
-   `wrangler kv key put --binding=kv --remote STRIPE_MODE "test"`
-2. For live mode, store your live keys as `STRIPE_LIVE_PUBLIC` and `STRIPE_LIVE_SECRET`. Test keys keep their
-   existing names, `STRIPE_TEST_PUBLIC` and `STRIPE_TEST_SECRET`.
-3. Make sure `RC_ALLOWED_REDIRECT_HOSTS` is set. It is now required. List hostnames only, without `https://`, and
-   include the port if it isn't 443 (`panel.example.com,panel.example.com:8443`).
-4. Change the gateway URL in ResellerClub to your Worker's address followed by `/pay`.
-5. Only offer this gateway for the currency in `RC_CURRENCY`.
-6. If you use a restricted Stripe key, it must be able to create and read PaymentIntents and read Charges.
+Do steps 1 to 5 before sending customers to the new version. The README describes each setting.
+
+1. Set the KV settings: `STRIPE_MODE` (`test` or `live`), `RC_CURRENCY`, `RC_ALLOWED_REDIRECT_HOSTS`, and
+   `STRIPE_TEST_PUBLIC` or `STRIPE_LIVE_PUBLIC`. List hostnames only, without `https://`, and include the port if it
+   isn't 443 (`panel.example.com,panel.example.com:8443`).
+2. **Create new keys.** Secrets are no longer read from KV, and any key that was stored there should be replaced. Use a
+   restricted Stripe key with PaymentIntents: Write and Charges: Read, and a new ResellerClub gateway key. Store them with
+   `wrangler secret put` as `STRIPE_TEST_SECRET` or `STRIPE_LIVE_SECRET`, and `RC_PAYMENT_GATEWAY_KEY`.
+3. Deploy, then add a Stripe webhook endpoint for `/webhook` with the events listed in the README. Store its signing
+   secret as `STRIPE_TEST_WEBHOOK_SECRET` or `STRIPE_LIVE_WEBHOOK_SECRET`. No payments are accepted until this is set.
+4. Optionally set `ALERT_WEBHOOK_URL` to receive alerts in Slack or a compatible service.
+5. Change the gateway URL in ResellerClub to your Worker's address followed by `/pay`, and only offer this gateway for
+   the currency in `RC_CURRENCY`.
+6. Delete the old copies from KV, for example
+   `wrangler kv key delete --binding=kv --remote STRIPE_TEST_SECRET` and the same for `RC_PAYMENT_GATEWAY_KEY`. Then
+   revoke the old keys.
 7. Make a full payment in test mode before switching to live mode.
 
 ### Changed
@@ -24,12 +31,19 @@ Security hardening. **This release has breaking changes: follow the upgrade step
   `RC_ALLOWED_REDIRECT_HOSTS` is missing or malformed.
 - **Breaking:** requests must include `resellerCurrency`, and it must match `RC_CURRENCY`.
 - **Breaking:** requests with a `|` in a signed field, such as the description, are rejected.
+- **Breaking:** the Stripe secret key and ResellerClub key are read from Worker secrets instead of KV.
+- **Breaking:** a Stripe webhook is required.
 - **Breaking:** only card payments are accepted. Delayed methods such as bank debits are no longer offered.
+- A payment can be reported to ResellerClub for up to 7 days after it was made.
 - Plain HTTP requests are redirected to HTTPS or refused, except on localhost.
 - Stripe failures return a retryable 503. Previously some were reported as "Payment not found".
 
 ### Fixed
 
+- Each transaction has one payment, so reopening an old link can no longer charge a customer twice. Reopening the link of
+  a paid order finishes it.
+- Repeated requests for a paid order return the same signed response instead of a new one.
+- Only payments created by this Worker can be reported as paid.
 - Test payments are never reported as paid in live mode.
 - Refunded, partly refunded and disputed payments are never reported as paid.
 - If the card was charged but the order could not be completed, the page retries, then lets the customer finish
@@ -41,4 +55,6 @@ Security hardening. **This release has breaking changes: follow the upgrade step
 
 ### Added
 
+- Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes.
+- Rate limiting per IP address, and cancellation of a payment after 10 declined attempts.
 - Automated tests using a mocked Stripe API: `npm test`.
