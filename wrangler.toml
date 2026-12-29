@@ -1,8 +1,12 @@
 #:schema node_modules/wrangler/config-schema.json
 name = "stripepayments"
 main = "src/worker.js"
-compatibility_date = "2024-09-03"
-compatibility_flags = [ "nodejs_compat" ]
+compatibility_date = "2026-12-15"
+
+# Preview URLs are public and would bypass protections set up on a custom domain.
+preview_urls = false
+# Once you have a custom domain, also turn off the public workers.dev address:
+# workers_dev = false
 
 # Automatically place your workloads in an optimal location to minimize latency.
 # If you are running back-end logic in a Worker, running it closer to your back-end infrastructure

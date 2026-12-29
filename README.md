@@ -197,6 +197,14 @@ routes = [
         <a href="https://dashboard.stripe.com/settings/radar">Stripe Radar rules</a> to block card testing.</li>
     <li>Only card payments are accepted, because they complete on the page.</li>
 </ul>
+<h3 id="known-limits">Known limits</h3>
+<ul>
+    <li>Resellerclub&#39;s protocol uses MD5 signatures, which are weak by current standards. Always use the long key
+        Resellerclub generates, never one you made up, and replace it regularly.</li>
+    <li>Payment links contain the signed order details, so treat them as private. The Worker doesn&#39;t log them.</li>
+    <li>Once you have a custom domain, set <code>workers_dev = false</code> in <code>wrangler.toml</code> to turn off the
+        public <code>workers.dev</code> address.</li>
+</ul>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3 id="common-issues">Common Issues</h3>
 <ul>

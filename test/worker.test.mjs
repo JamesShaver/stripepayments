@@ -176,7 +176,12 @@ test('a valid link serves the payment page for the right amount', async () => {
   assert.equal(response.status, 200);
   assert.equal(stripeCalls[0].body.get('amount'), '10000');
   assert.equal(stripeCalls[0].body.get('currency'), 'usd');
-  assert.match(response.headers.get('content-security-policy'), /form-action https:\/\/rc\.example;/);
+  const csp = response.headers.get('content-security-policy');
+  assert.match(csp, /form-action https:\/\/rc\.example;/);
+  assert.ok(!csp.includes('unsafe-inline'));
+  const html = await response.text();
+  const loaded = [...html.matchAll(/(?:src|href)="(https?:[^"]+)"/g)].map((m) => new URL(m[1]).host);
+  assert.deepEqual(loaded, ['js.stripe.com']);
 });
 
 test('a completed payment returns a correctly signed response', async () => {
@@ -269,7 +274,9 @@ test('refunded, part-refunded and disputed payments are not signed', async () =>
 test('only card payments are offered', async () => {
   await pay();
   const { body } = stripeCalls[0];
-  assert.equal(body.get('payment_method_types[0]'), 'card');
+  assert.equal(body.get('allowed_payment_method_types[0]'), 'card');
+  // Stripe rejects this older parameter since API version 2026-09-30.
+  assert.ok(![...body.keys()].some((k) => k.startsWith('payment_method_types')));
   assert.ok(![...body.keys()].some((k) => k.startsWith('automatic_payment_methods')));
 });
 
@@ -281,7 +288,7 @@ async function runPage({ confirm, replies, intent = { status: 'requires_payment_
   const configJson = html.match(/id="payment-config">([\s\S]*?)<\/script>/)[1];
   const elements = {};
   const makeElement = () => ({
-    textContent: '', disabled: false, children: [], classList: { add() {}, remove() {} },
+    textContent: '', disabled: false, children: [], hidden: true,
     addEventListener(type, fn) { this[type] = fn; },
     appendChild(child) { this.children.push(child); },
     submit() { page.submitted = this; },
@@ -340,6 +347,7 @@ test('a final rejection is shown and not retried', async () => {
   await page.click();
   assert.equal(page.completes, 1);
   assert.equal(page.elements.submit.disabled, true);
+  assert.equal(page.elements['payment-message'].hidden, false);
   assert.equal(page.elements['payment-message'].textContent, 'Payment could not be verified.');
 });
 

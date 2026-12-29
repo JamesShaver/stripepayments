@@ -8,6 +8,8 @@ Security hardening. **This release has breaking changes: follow the upgrade step
 
 Do steps 1 to 5 before sending customers to the new version. The README describes each setting.
 
+Run `npm ci` first, because dependencies have changed.
+
 1. Set the KV settings: `STRIPE_MODE` (`test` or `live`), `RC_CURRENCY`, `RC_ALLOWED_REDIRECT_HOSTS`, and
    `STRIPE_TEST_PUBLIC` or `STRIPE_LIVE_PUBLIC`. List hostnames only, without `https://`, and include the port if it
    isn't 443 (`panel.example.com,panel.example.com:8443`).
@@ -35,6 +37,10 @@ Do steps 1 to 5 before sending customers to the new version. The README describe
 - **Breaking:** a Stripe webhook is required.
 - **Breaking:** only card payments are accepted. Delayed methods such as bank debits are no longer offered.
 - A payment can be reported to ResellerClub for up to 7 days after it was made.
+- Updated the Stripe SDK from version 16 to 23, Stripe.js to the `endive` release, and the Workers compatibility date to
+  2026-12-15. The `nodejs_compat` flag is no longer needed.
+- The payment page no longer loads Bootstrap or images from other companies. Its look is slightly different.
+- Stricter content security policy, and preview URLs are turned off.
 - Plain HTTP requests are redirected to HTTPS or refused, except on localhost.
 - Stripe failures return a retryable 503. Previously some were reported as "Payment not found".
 
@@ -55,6 +61,7 @@ Do steps 1 to 5 before sending customers to the new version. The README describe
 
 ### Added
 
+- Continuous integration (tests, build and dependency audit) and weekly Dependabot updates for npm and GitHub Actions.
 - Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes.
 - Rate limiting per IP address, and cancellation of a payment after 10 declined attempts.
 - Automated tests using a mocked Stripe API: `npm test`.

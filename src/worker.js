@@ -20,6 +20,21 @@ const WEBHOOK_EVENTS = new Set([
 ]);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+// Kept in the page so that it loads nothing from other companies except Stripe.js.
+const PAGE_CSS = `
+  :root { --brand: #0d6efd; --action: #198754; --text: #212529; --border: #dee2e6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  .card { max-width: 640px; margin: 0 auto; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  h1 { margin: 0; padding: 16px; background: var(--brand); color: #fff; font-size: 20px; }
+  form { padding: 16px; }
+  button { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; width: 100%; margin-top: 16px;
+    padding: 14px 16px; border: 0; border-radius: 6px; background: var(--action); color: #fff; font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+  button:disabled { opacity: .65; cursor: default; }
+  #payment-message { margin: 16px 0 0; padding: 12px 16px; border-radius: 6px; background: #f8d7da; color: #58151c; }
+`;
+
 class HttpError extends Error {
   constructor(status, message) {
     super(message);
@@ -170,7 +185,7 @@ async function handlePaymentPage(request, env) {
       description: p.description.slice(0, 1000) || undefined,
       // Cards only: delayed methods (e.g. bank debits) can settle days after
       // the customer has left the page.
-      payment_method_types: ['card'],
+      allowed_payment_method_types: ['card'],
       // `transid` lets webhook events find the order. The rest is for reference in the Stripe dashboard.
       metadata: {
         transid: p.transid,
@@ -221,31 +236,21 @@ async function handlePaymentPage(request, env) {
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>Pay Securely through Stripe</title>
-      <script src="https://js.stripe.com/v3/"></script>
-      <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+      <script src="https://js.stripe.com/endive/stripe.js"></script>
+      <style nonce="${nonce}">${PAGE_CSS}</style>
     </head>
     <body>
-      <div class="container">
-        <div class="card">
-          <div class="card-header bg-primary">
-            <img src="https://cdn.brandfolder.io/KGT2DTA4/at/v5bcwzcgcmgbp3676v3rg79q/Powered_by_Stripe_-_white.png?width=220&height=50" alt="Powered by Stripe" />
-          </div>
-          <div class="card-body">
-            <form id="payment-form">
-              <div id="payment-element"></div>
-              <button id="submit" class="w-100 btn btn-success mt-2" type="submit">
-                <div class="d-flex">
-                  <div class="me-auto p-2">
-                    <span id="button-text">Pay now</span>
-                  </div>
-                  <div class="p-2">Amount: ${displayAmount}</div>
-                </div>
-              </button>
-              <div id="payment-message" class="alert alert-danger mt-2 d-none" role="alert"></div>
-            </form>
-          </div>
-        </div>
-      </div>
+      <main class="card">
+        <h1>Pay securely with Stripe</h1>
+        <form id="payment-form">
+          <div id="payment-element"></div>
+          <button id="submit" type="submit">
+            <span id="button-text">Pay now</span>
+            <span>Amount: ${displayAmount}</span>
+          </button>
+          <p id="payment-message" role="alert" hidden></p>
+        </form>
+      </main>
       <script type="application/json" id="payment-config">${jsonForScript(pageConfig)}</script>
       <script nonce="${nonce}">
         const config = JSON.parse(document.getElementById('payment-config').textContent);
@@ -263,7 +268,7 @@ async function handlePaymentPage(request, env) {
         function showMessage(text) {
           const message = document.getElementById('payment-message');
           message.textContent = text;
-          message.classList.remove('d-none');
+          message.hidden = false;
         }
 
         form.addEventListener('submit', (event) => {
@@ -352,9 +357,9 @@ async function handlePaymentPage(request, env) {
     "default-src 'none'",
     `script-src 'nonce-${nonce}' https://js.stripe.com https://*.js.stripe.com`,
     "frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com",
-    "connect-src 'self' https://api.stripe.com https://*.stripe.com",
-    "style-src https://cdn.jsdelivr.net 'unsafe-inline'",
-    "img-src https://cdn.brandfolder.io https://*.stripe.com data:",
+    "connect-src 'self' https://api.stripe.com",
+    `style-src 'nonce-${nonce}'`,
+    "img-src https://*.stripe.com data:",
     `form-action ${redirectUrl.origin}`,
     "frame-ancestors 'none'",
     "base-uri 'none'",
@@ -541,6 +546,7 @@ function commonHeaders() {
     'Referrer-Policy': 'strict-origin',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'camera=(), geolocation=(), microphone=()',
     'Strict-Transport-Security': 'max-age=31536000',
   };
 }
