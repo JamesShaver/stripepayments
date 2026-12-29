@@ -87,6 +87,11 @@ class_name = "Order"
 tag = "v1"
 new_sqlite_classes = ["Order"]
 
+# Optional: remove the "# " from the next two lines to get payment alerts by email.
+# See "Alerts" in README.md for the other steps.
+# [[send_email]]
+# name = "ALERT_EMAIL"
+
 # Requests per customer IP address, for /pay and /complete. Counted separately in
 # each Cloudflare location, so this slows abuse down rather than being an exact cap.
 [[ratelimits]]

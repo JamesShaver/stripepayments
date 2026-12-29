@@ -38,6 +38,8 @@ let logs;
 let objects;
 let alerts;
 let alertStatus;
+let emails;
+let emailError;
 let rateLimited;
 
 globalThis.fetch = async (url, init) => {
@@ -69,11 +71,17 @@ function makeEnv(overrides = {}) {
     RC_PAYMENT_GATEWAY_KEY: GATEWAY_KEY,
   };
   for (const [key, value] of Object.entries(overrides)) {
-    (/_SECRET$|_KEY$|^ALERT_/.test(key) ? secrets : settings)[key] = value;
+    (/_SECRET$|_KEY$|^ALERT_WEBHOOK_URL$/.test(key) ? secrets : settings)[key] = value;
   }
   const env = {
     ...secrets,
     kv: { get: async (key) => { kvReads++; return settings[key] ?? null; } },
+    ALERT_EMAIL: {
+      send: async (email) => {
+        emails.push(email);
+        if (emailError) throw emailError;
+      },
+    },
     RATE_LIMITER: { limit: async () => ({ success: !rateLimited }) },
     ORDERS: {
       idFromName: (name) => name,
@@ -172,6 +180,8 @@ beforeEach(() => {
   objects = {};
   alerts = [];
   alertStatus = 200;
+  emails = [];
+  emailError = null;
   rateLimited = false;
 });
 
@@ -649,6 +659,48 @@ test('refunds after reporting and all disputes raise an alert', async () => {
   assert.equal(failed.status, 503, 'Stripe must send the event again');
 });
 
+test('a disputed order never asks the merchant to approve it', async () => {
+  for (const disputeFirst of [true, false]) {
+    saveOrder();
+    alerts = [];
+    const env = alertEnv();
+    const dispute = () => webhook('charge.dispute.created', { payment_intent: 'pi_abc' }, { env });
+    if (disputeFirst) await dispute();
+    await webhook('payment_intent.succeeded', makeIntent(), { env });
+    if (!disputeFirst) await dispute();
+    assert.equal(saved().alarm, null);
+    await fireAlarm(env);
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /disputed/);
+  }
+});
+
+test('alerts are sent by email', async () => {
+  const addresses = { ALERT_EMAIL_TO: 'owner@example.com', ALERT_EMAIL_FROM: 'alerts@example.com' };
+  const dispute = (env) => webhook('charge.dispute.created', { payment_intent: 'pi_abc' }, { env });
+  saveOrder();
+  assert.equal((await dispute(makeEnv(addresses))).status, 200);
+  assert.equal(emails[0].to, 'owner@example.com');
+  assert.equal(emails[0].from, 'alerts@example.com');
+  assert.equal(emails[0].subject, '[TEST] Customer disputed a payment');
+  assert.match(emails[0].text, /transid: T100\npaymentIntent: pi_abc/);
+
+  // One working channel is enough: trying again would repeat the alert there.
+  emailError = Object.assign(new Error('owner@example.com refused'), { code: 'E_RECIPIENT_PLAN_RESTRICTED' });
+  logs = [];
+  assert.equal((await dispute(makeEnv({ ...addresses, ALERT_WEBHOOK_URL: ALERT_URL }))).status, 200);
+  assert.equal(alerts.length, 1);
+  assert.match(inspect(logs), /E_RECIPIENT_PLAN_RESTRICTED/);
+  assert.ok(!inspect(logs).includes('owner@example.com'));
+
+  assert.equal((await dispute(makeEnv(addresses))).status, 503);
+  emailError = null;
+  assert.equal((await dispute(makeEnv({ ALERT_EMAIL_TO: 'owner@example.com' }))).status, 503);
+  const env = makeEnv(addresses);
+  delete env.ALERT_EMAIL;
+  assert.equal((await dispute(env)).status, 503);
+});
+
 test('events for other payments or the other mode are ignored', async () => {
   saveOrder();
   const env = alertEnv();
@@ -798,8 +850,10 @@ test('branding cannot inject markup, CSS or policy directives', async () => {
     assert.equal(html.match(/<script/g).length, 3, x);
     assert.ok(!csp.includes('evil.test'), x);
     assert.equal(csp.match(/script-src/g).length, 1);
-    const ownMarkup = html.replace(/<script[\s\S]*?<\/script>/g, '');
-    assert.ok(!/"onerror=|href="javascript|<script/.test(ownMarkup), x);
+    // Everything branding adds to the markup comes before the JSON settings block.
+    const end = html.indexOf('<script type="application/json"');
+    assert.ok(end > html.indexOf('</main>'));
+    assert.ok(!/"onerror=|href="javascript/.test(html.slice(0, end)), x);
   }
 });
 

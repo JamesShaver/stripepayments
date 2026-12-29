@@ -18,7 +18,8 @@ Run `npm ci` first, because dependencies have changed.
    `wrangler secret put` as `STRIPE_TEST_SECRET` or `STRIPE_LIVE_SECRET`, and `RC_PAYMENT_GATEWAY_KEY`.
 3. Deploy, then add a Stripe webhook endpoint for `/webhook` with the events listed in the README. Store its signing
    secret as `STRIPE_TEST_WEBHOOK_SECRET` or `STRIPE_LIVE_WEBHOOK_SECRET`. No payments are accepted until this is set.
-4. Optionally set `ALERT_WEBHOOK_URL` to receive alerts in Slack or a compatible service.
+4. Optionally set up alerts by email, Slack or both, as described under "Alerts" in the README. Otherwise, check the
+   Worker's logs for them.
 5. Change the gateway URL in ResellerClub to your Worker's address followed by `/pay`, and only offer this gateway for
    the currency in `RC_CURRENCY`.
 6. Delete the old copies from KV, for example
@@ -66,6 +67,7 @@ Run `npm ci` first, because dependencies have changed.
 - `npm run test-link` and README steps for testing payments locally, without deploying.
 - A clear message when Stripe's card form can't be loaded.
 - Continuous integration (tests, build and dependency audit) and weekly Dependabot updates for npm and GitHub Actions.
-- Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes.
+- Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes. They are
+  logged, and can optionally be sent by email, using Cloudflare Email Service, and to Slack.
 - Rate limiting per IP address, and cancellation of a payment after 10 declined attempts.
 - Automated tests using a mocked Stripe API: `npm test`.

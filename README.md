@@ -60,7 +60,7 @@ wrangler kv key put --binding=kv --remote RC_ALLOWED_REDIRECT_HOSTS "your-contro
 <pre>wrangler secret put STRIPE_TEST_SECRET
 wrangler secret put STRIPE_TEST_WEBHOOK_SECRET
 wrangler secret put RC_PAYMENT_GATEWAY_KEY
-wrangler secret put ALERT_WEBHOOK_URL   # optional</pre>
+wrangler secret put ALERT_WEBHOOK_URL   # optional, see Alerts</pre>
 <p>For <code>STRIPE_TEST_SECRET</code>, use a Stripe <a href="https://docs.stripe.com/keys#create-restricted-api-key">restricted
     key</a> with only <strong>PaymentIntents: Write</strong> and <strong>Charges: Read</strong>.</p>
 <h3 id="3-deploy-the-cloudflare-worker">3. Deploy the Cloudflare Worker</h3>
@@ -192,8 +192,8 @@ routes = [
 
 
 <h2 id="configuration">Configuration</h2>
-<p>Settings, in KV storage. All are required. (For the optional <code>BRANDING</code> setting, see
-    <a href="#branding">Branding</a>.)</p>
+<p>Settings, in KV storage. All are required. (Optional settings are described under
+    <a href="#branding">Branding</a> and <a href="#alerts">Alerts</a>.)</p>
 <ul>
     <li><code>STRIPE_MODE</code>: <code>test</code> or <code>live</code>. The Worker refuses to run if the Stripe keys don&#39;t match, and
         never reports a test payment as real while in <code>live</code> mode. Do not offer the gateway to real customers in
@@ -209,8 +209,8 @@ routes = [
     <li><code>STRIPE_TEST_SECRET</code>: Your Stripe secret or restricted key.</li>
     <li><code>STRIPE_TEST_WEBHOOK_SECRET</code>: The signing secret of your Stripe webhook endpoint.</li>
     <li><code>RC_PAYMENT_GATEWAY_KEY</code>: The Resellerclub payment gateway key.</li>
-    <li><code>ALERT_WEBHOOK_URL</code>: (optional, recommended): A Slack-compatible incoming webhook URL that receives alerts. Alerts are always
-        written to the Worker logs too.</li>
+    <li><code>ALERT_WEBHOOK_URL</code>: (optional): A Slack-compatible incoming webhook URL that receives alerts. See
+        <a href="#alerts">Alerts</a>.</li>
 </ul>
 <p>In <code>live</code> mode, the three Stripe values are read from <code>STRIPE_LIVE_PUBLIC</code>,
     <code>STRIPE_LIVE_SECRET</code> and <code>STRIPE_LIVE_WEBHOOK_SECRET</code> instead.</p>
@@ -273,6 +273,33 @@ routes = [
 <p>A mistake in the branding never stops payments. Invalid values are left out and logged as
     <code>branding_invalid</code>.</p>
 <h2 id="alerts">Alerts</h2>
+<p>Alerts tell you when a payment needs your attention, such as a customer who paid but got nothing. They are always written
+    to the Worker&#39;s logs. You can also have them sent by email, to Slack, or both. This is optional, but without it you have
+    to check the logs yourself.</p>
+<h3 id="alerts-email">Email (optional)</h3>
+<p>Email is sent by <a href="https://developers.cloudflare.com/email-service/">Cloudflare Email Service</a>, so there is no other
+    account or API key. You need a domain that uses Cloudflare DNS. Sending to your own verified address is free, including on
+    the Workers Free plan.</p>
+<ol>
+    <li>In the Cloudflare dashboard, go to <strong>Compute &gt; Email Service &gt; Email Sending</strong>, select
+        <strong>Onboard Domain</strong> and choose your domain. Cloudflare adds the DNS records.</li>
+    <li>Go to <strong>Compute &gt; Email Service &gt; Email Routing &gt; Destination Addresses</strong>, add the address that
+        should receive alerts, and select the link in the email Cloudflare sends you.</li>
+    <li>Set both addresses. <code>ALERT_EMAIL_FROM</code> can be any address on the domain from step 1:
+<pre>wrangler kv key put --binding=kv --remote ALERT_EMAIL_TO "you@example.com"
+wrangler kv key put --binding=kv --remote ALERT_EMAIL_FROM "alerts@example.com"</pre></li>
+    <li>In <code>wrangler.toml</code>, remove the <code># </code> in front of <code>[[send_email]]</code> and
+        <code>name = &quot;ALERT_EMAIL&quot;</code>, then run <code>wrangler deploy</code>.</li>
+    <li>Test it: with <code>STRIPE_MODE</code> set to <code>test</code>, pay with the dispute card
+        <code>4000 0000 0000 0259</code>. The subject of the email starts with <code>[TEST]</code>.</li>
+</ol>
+<p>To try it with <code>wrangler dev</code>, you only need steps 3 and 4, with <code>--local</code> instead of
+    <code>--remote</code> and without deploying. Emails are then printed in the
+    terminal instead of being sent.</p>
+<h3 id="alerts-slack">Slack (optional)</h3>
+<p>Create an <a href="https://api.slack.com/messaging/webhooks">incoming webhook</a> and store its URL with
+    <code>wrangler secret put ALERT_WEBHOOK_URL</code>. Other services that accept Slack&#39;s format also work.</p>
+<h3 id="alerts-list">What you are told about</h3>
 <p>Resellerclub is told about a payment by the customer&#39;s browser, so some situations need you to act:</p>
 <ul>
     <li><code>paid_not_reported</code>: A customer paid but didn&#39;t return to Resellerclub within 15 minutes. Ask them to
@@ -281,8 +308,12 @@ routes = [
         finish the order and be credited twice.</li>
     <li><code>refunded_after_report</code>: A payment was refunded after Resellerclub was told it was paid. Reverse it in
         Resellerclub too.</li>
-    <li><code>payment_disputed</code>: A customer disputed a payment.</li>
+    <li><code>payment_disputed</code>: A customer disputed a payment. Respond in the Stripe dashboard, and don&#39;t approve the
+        order in Resellerclub until the dispute is settled.</li>
 </ul>
+<p>If every method you set up fails, the Worker tries again later. The reason is logged as <code>alert_delivery_failed</code>,
+    for example <code>E_RECIPIENT_PLAN_RESTRICTED</code> when the receiving address has not been verified.</p>
+
 <h2 id="security">Security</h2>
 <ul>
     <li>Incoming requests must carry a valid Resellerclub checksum; unsigned or tampered requests are rejected.</li>

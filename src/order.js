@@ -41,7 +41,7 @@ export class Order extends DurableObject {
     const order = await this.get();
     if (order.paidAt) return;
     await this.#update({ paidAt: Date.now() });
-    if (!order.reportedAt && !order.refundedAt) {
+    if (!order.reportedAt && !order.refundedAt && !order.disputedAt) {
       await this.ctx.storage.setAlarm(Date.now() + UNREPORTED_AFTER_MS);
     }
   }
@@ -50,6 +50,12 @@ export class Order extends DurableObject {
     const order = await this.#update({ refundedAt: Date.now() });
     await this.ctx.storage.deleteAlarm();
     return order;
+  }
+
+  // Disputes have their own alert. The unreported-payment one would suggest approving the order.
+  async markDisputed() {
+    await this.#update({ disputedAt: Date.now() });
+    await this.ctx.storage.deleteAlarm();
   }
 
   // Returns the number of declines so far. Repeated events are counted once.
@@ -63,8 +69,8 @@ export class Order extends DurableObject {
 
   async alarm() {
     const order = await this.get();
-    if (!order?.paidAt || order.reportedAt || order.refundedAt) return;
-    const delivered = await sendAlert(this.env, 'paid_not_reported',
+    if (!order?.paidAt || order.reportedAt || order.refundedAt || order.disputedAt) return;
+    const delivered = await sendAlert(this.env, 'paid_not_reported', 'Customer paid but the order is not finished',
       'A customer paid but did not return to ResellerClub. Ask them to reopen their payment link, approve this transaction in ResellerClub yourself, or refund it.',
       { transid: order.transid, paymentIntent: order.paymentIntentId });
     // Throwing makes Cloudflare retry the alarm.

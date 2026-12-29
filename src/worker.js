@@ -538,11 +538,13 @@ async function handleWebhook(request, env) {
   } else if (event.type === 'charge.refunded') {
     const { reportedAt } = await order.markRefunded();
     if (reportedAt) {
-      delivered = await sendAlert(env, 'refunded_after_report',
+      delivered = await sendAlert(env, 'refunded_after_report', 'Refunded payment needs reversing in ResellerClub',
         'A payment was refunded after ResellerClub was told it was paid. Reverse it in ResellerClub too.', details);
     }
   } else {
-    delivered = await sendAlert(env, 'payment_disputed', 'A customer disputed a payment.', details);
+    await order.markDisputed();
+    delivered = await sendAlert(env, 'payment_disputed', 'Customer disputed a payment',
+      'A customer disputed a payment. Respond in the Stripe dashboard, and do not approve or keep the order in ResellerClub until it is settled.', details);
   }
   // An error makes Stripe send the event again later.
   if (!delivered) throw new HttpError(503, 'Alert could not be delivered');
