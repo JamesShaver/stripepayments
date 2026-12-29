@@ -64,11 +64,12 @@ kv_namespaces = [
         storing Stripe API keys and your payment gateway key:</li>
 </ol>
 <p>
-<pre>wrangler kv key put --binding=kv STRIPE_TEST_PUBLIC "your-stripe-public-key"
-wrangler kv key put --binding=kv STRIPE_TEST_SECRET "your-stripe-secret-key"
-wrangler kv key put --binding=kv RC_PAYMENT_GATEWAY_KEY "your-resellerclub-payment-gateway-key"
-wrangler kv key put --binding=kv RC_CURRENCY "usd"
-wrangler kv key put --binding=kv RC_ALLOWED_REDIRECT_HOSTS "your-control-panel-domain.com"</pre>
+<pre>wrangler kv key put --binding=kv --remote STRIPE_MODE "test"
+wrangler kv key put --binding=kv --remote STRIPE_TEST_PUBLIC "your-stripe-public-key"
+wrangler kv key put --binding=kv --remote STRIPE_TEST_SECRET "your-stripe-secret-key"
+wrangler kv key put --binding=kv --remote RC_PAYMENT_GATEWAY_KEY "your-resellerclub-payment-gateway-key"
+wrangler kv key put --binding=kv --remote RC_CURRENCY "usd"
+wrangler kv key put --binding=kv --remote RC_ALLOWED_REDIRECT_HOSTS "your-control-panel-domain.com"</pre>
 </p>
 <h3 id="3-deploy-the-cloudflare-worker">3. Deploy the Cloudflare Worker</h3>
 <p>Once you&#39;ve configured the KV storage and set up your <code>wrangler.toml</code>, you can deploy the worker:</p>
@@ -83,7 +84,8 @@ wrangler kv key put --binding=kv RC_ALLOWED_REDIRECT_HOSTS "your-control-panel-d
     <li>Log in to your <strong>Resellerclub</strong> account and go to the <strong>Payment Gateway Integration</strong>
         section.</li>
     <li>Enter the following details and save your changes by clicking Submit:</li>
-    <li>Add your Cloudflare Worker URL as the endpoint for handling payments.
+    <li>Add your Cloudflare Worker URL followed by <code>/pay</code> as the endpoint for handling payments
+        (e.g. <code>https://pay.example.com/pay</code>).
         <ul>
             <li><strong>Gateway Name:</strong> This is the heading for your Payment Gateway and it will be displayed to
                 your Customers / Sub-Resellers on the Payment page within a dropdown of options. You could add for
@@ -151,20 +153,24 @@ routes = [
 <h2 id="configuration">Configuration</h2>
 <p>Make sure the following environment variables are correctly set in <strong>KV Storage</strong>:</p>
 <ul>
-    <li><code>STRIPE_TEST_PUBLIC</code>: Your Stripe public key.</li>
-    <li><code>STRIPE_TEST_SECRET</code>: Your Stripe secret key.</li>
+    <li><code>STRIPE_MODE</code> (required): <code>test</code> or <code>live</code>. The Worker refuses to run if the Stripe
+        keys don&#39;t match, and never reports a test payment as real while in <code>live</code> mode. Do not offer the
+        gateway to real customers in <code>test</code> mode.</li>
+    <li><code>STRIPE_TEST_PUBLIC</code> and <code>STRIPE_TEST_SECRET</code>: Your Stripe test keys, used in <code>test</code> mode.</li>
+    <li><code>STRIPE_LIVE_PUBLIC</code> and <code>STRIPE_LIVE_SECRET</code>: Your Stripe live keys, used in <code>live</code> mode.</li>
     <li><code>RC_PAYMENT_GATEWAY_KEY</code>: The Resellerclub payment gateway key.</li>
     <li><code>RC_CURRENCY</code> (required): The ISO currency code your Resellerclub selling amounts are in (e.g. <code>usd</code>).
         Resellerclub does not sign the currency, so the Worker pins it here and rejects requests for any other currency.</li>
-    <li><code>RC_ALLOWED_REDIRECT_HOSTS</code> (strongly recommended): Comma-separated hostnames Resellerclub may redirect back to
-        (your control panel / brand domain). If unset, any <code>https</code> redirect URL is accepted.</li>
+    <li><code>RC_ALLOWED_REDIRECT_HOSTS</code> (required): Comma-separated hostnames Resellerclub may redirect back to
+        (your control panel / brand domain), without <code>https://</code>. Include the port if it isn&#39;t 443.</li>
 </ul>
 <h2 id="security">Security</h2>
 <ul>
     <li>Incoming requests must carry a valid Resellerclub checksum; unsigned or tampered requests are rejected.</li>
     <li>Payment status is never trusted from the browser. After payment, the Worker retrieves the PaymentIntent from Stripe,
         confirms it succeeded for the expected amount and currency, and only then generates the response checksum.</li>
-    <li>Only payment methods that complete on the page (no off-site redirects) are enabled.</li>
+    <li>Refunded and disputed payments are never reported as paid.</li>
+    <li>Only card payments are accepted, because they complete on the page.</li>
 </ul>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3 id="common-issues">Common Issues</h3>
@@ -177,6 +183,7 @@ routes = [
 </ul>
 <h3 id="debugging">Debugging</h3>
 <ul>
+    <li>Run <code>npm test</code> to run the tests. They use a mocked Stripe API and need no keys.</li>
     <li>Use <code>wrangler dev</code> for local testing and debugging.</li>
     <li>Use the Cloudflare dashboard&#39;s <strong>Worker Logs</strong> feature to view logs in real time if issues
         arise in production.</li>

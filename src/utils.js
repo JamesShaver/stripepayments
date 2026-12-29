@@ -48,9 +48,12 @@ export function jsonForScript(value) {
 }
 
 // https://docs.stripe.com/currencies#zero-decimal
-const ZERO_DECIMAL = new Set(['bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'ugx', 'vnd', 'vuv', 'xaf', 'xof', 'xpf']);
+const ZERO_DECIMAL = new Set(['bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'vnd', 'vuv', 'xaf', 'xof', 'xpf']);
 // https://docs.stripe.com/currencies#three-decimal
 const THREE_DECIMAL = new Set(['bhd', 'jod', 'kwd', 'omr', 'tnd']);
+// https://docs.stripe.com/currencies#special-cases
+// Sent to Stripe with two decimals, but fractions can't be charged.
+const WHOLE_UNITS_ONLY = new Set(['isk', 'ugx']);
 
 // Convert a decimal amount string (e.g. "12.99") to Stripe's smallest currency
 // unit without floating point. Any sub-unit remainder rounds UP so the
@@ -65,6 +68,7 @@ export function toMinorUnits(amount, currency) {
   if (/[1-9]/.test(rest)) minor += 1n;
   // Stripe requires three-decimal currency amounts to end in 0.
   if (digits === 3 && minor % 10n !== 0n) minor += 10n - (minor % 10n);
+  if (WHOLE_UNITS_ONLY.has(currency) && minor % 100n !== 0n) minor += 100n - (minor % 100n);
   if (minor <= 0n || minor > 99999999n) return null;
   return Number(minor);
 }
