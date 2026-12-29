@@ -2,7 +2,11 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { inspect } from 'node:util';
 import Stripe from 'stripe';
@@ -676,6 +680,22 @@ test('a payment is cancelled after ten declines, counting each event once', asyn
   assert.equal((await decline('evt_10')).status, 200);
 });
 
+// --- Local testing ---
+
+test('npm run test-link creates a link that the Worker accepts', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'test-link-'));
+  try {
+    writeFileSync(join(folder, '.dev.vars'), `RC_PAYMENT_GATEWAY_KEY=${GATEWAY_KEY}\r\n`);
+    const script = fileURLToPath(new URL('../scripts/test-link.mjs', import.meta.url));
+    const link = execFileSync(process.execPath, [script, '12.50'], { cwd: folder, encoding: 'utf8' }).trim();
+    const response = await worker.fetch(new Request(link), makeEnv({ RC_ALLOWED_REDIRECT_HOSTS: 'httpbin.org' }));
+    assert.equal(response.status, 200);
+    assert.equal(stripeCalls[0].body.get('amount'), '1250');
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+});
+
 // --- Rate limiting ---
 
 test('rate-limited requests are refused before using KV or Stripe', async () => {
@@ -695,9 +715,11 @@ const brandedPage = async (branding) => {
   return { html: await response.text(), csp: response.headers.get('content-security-policy') };
 };
 
-test('the example branding file is valid', () => {
-  const example = readFileSync(new URL('../branding.example.json', import.meta.url), 'utf8');
-  assert.deepEqual(parseBranding(example).problems, []);
+test('the example branding files are valid', () => {
+  for (const name of ['branding.example.json', 'branding.night.example.json']) {
+    const example = readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+    assert.deepEqual(parseBranding(example).problems, [], name);
+  }
 });
 
 test('branding styles the page and is passed to Stripe', async () => {

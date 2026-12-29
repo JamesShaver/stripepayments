@@ -63,6 +63,7 @@ Run `npm ci` first, because dependencies have changed.
 
 - Optional branding: name, logo, colours, custom fonts and Stripe's Appearance API, through the `BRANDING` setting. See the
   README.
+- `npm run test-link` and README steps for testing payments locally, without deploying.
 - A clear message when Stripe's card form can't be loaded.
 - Continuous integration (tests, build and dependency audit) and weekly Dependabot updates for npm and GitHub Actions.
 - Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes.

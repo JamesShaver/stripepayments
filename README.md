@@ -113,12 +113,50 @@ wrangler secret put ALERT_WEBHOOK_URL   # optional</pre>
     <li>After the payment is confirmed, the Worker will generate the checksum and redirect the user back to
         Resellerclub.</li>
 </ul>
-<h3 id="5-local-development">5. Local Development</h3>
-<p>To test your Cloudflare Worker locally, you can use <code>wrangler</code>&#39;s development mode:
-    <code>wrangler dev</code>
-</p>
-<p>This will run your Worker locally on <code>http://127.0.0.1:8787</code> and allow you to test it before deploying,
-    though you should expect the checksum to fail as it&#39;s not going through Resellerclub.</p>
+<h3 id="5-local-development">5. Test locally</h3>
+<p>You can test everything except the return to Resellerclub on your own computer, without deploying. You need a Stripe
+    account in test mode and the <a href="https://docs.stripe.com/cli/install">Stripe CLI</a>. Run every command from the
+    project folder.</p>
+<ol>
+    <li>Install the dependencies and add local settings. <code>--local</code> keeps them on your computer:
+<pre>npm ci
+npx wrangler kv key put --binding=kv --local STRIPE_MODE test
+npx wrangler kv key put --binding=kv --local STRIPE_TEST_PUBLIC "pk_test_..."
+npx wrangler kv key put --binding=kv --local RC_CURRENCY usd
+npx wrangler kv key put --binding=kv --local RC_ALLOWED_REDIRECT_HOSTS httpbin.org</pre></li>
+    <li>Forward Stripe&#39;s events to your computer, and leave this running. The quotes are needed in PowerShell:
+<pre>stripe login
+stripe listen --events "payment_intent.succeeded,payment_intent.payment_failed,charge.refunded,charge.dispute.created" --forward-to http://127.0.0.1:8787/webhook</pre></li>
+    <li>Create a file named <code>.dev.vars</code>, which git ignores. Use the <code>whsec_...</code> value printed in the
+        previous step, and test keys only:
+<pre>STRIPE_TEST_SECRET=sk_test_...
+STRIPE_TEST_WEBHOOK_SECRET=whsec_...
+RC_PAYMENT_GATEWAY_KEY=local-test-key</pre></li>
+    <li>In a second terminal, run <code>npx wrangler dev</code>. Restart it whenever you change <code>.dev.vars</code>.</li>
+    <li>In a third terminal, run <code>npm run test-link</code> and open the link it prints. It is signed with the key in
+        <code>.dev.vars</code>, and each link is a new order. After payment, httpbin.org stands in for Resellerclub and shows
+        what it would have received.</li>
+</ol>
+<p>Use any future expiry date and any CVC:</p>
+<table>
+    <tr><th>Test</th><th>How</th><th>Expected</th></tr>
+    <tr><td>Payment</td><td><code>4242 4242 4242 4242</code></td><td>httpbin shows <code>&quot;status&quot;: &quot;Y&quot;</code></td></tr>
+    <tr><td>Decline</td><td><code>4000 0000 0000 0002</code></td><td>An error, and you can try again</td></tr>
+    <tr><td>3D Secure</td><td><code>4000 0000 0000 3220</code></td><td>A pop-up, then success</td></tr>
+    <tr><td>Dispute</td><td><code>4000 0000 0000 0259</code></td><td><code>payment_disputed</code> in the <code>wrangler dev</code> terminal</td></tr>
+    <tr><td>Refund</td><td>Refund a finished payment in the Stripe dashboard</td><td><code>refunded_after_report</code>, and the link is refused when reopened</td></tr>
+    <tr><td>Missed payment</td><td>Block <code>/complete</code> in the browser&#39;s developer tools, pay, and wait 15 minutes</td><td><code>paid_not_reported</code></td></tr>
+</table>
+<p>If something doesn&#39;t work:</p>
+<ul>
+    <li><strong>Missing entry-point:</strong> you are not in the project folder.</li>
+    <li><strong>Invalid request signature:</strong> <code>.dev.vars</code> changed after <code>wrangler dev</code> started, or
+        after the link was made.</li>
+    <li><strong>No <code>POST /webhook</code> lines:</strong> <code>stripe listen</code> is not running, or is signed in to a
+        different Stripe account from your secret key.</li>
+    <li><strong><code>webhook_rejected</code>:</strong> the <code>whsec_...</code> value is not the one
+        <code>stripe listen</code> printed.</li>
+</ul>
 
 <h3 id="6-optional-setup-a-subdomain-pointing-to-your-worker">6. (Optional) Setup a subdomain pointing to your worker</h3>
 <p>Custom Domains can be attached to your Worker via the <a target="_NEW" href="https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#set-up-a-custom-domain-in-the-dashboard">Cloudflare dashboard</a>, <a target="_NEW" href="https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#set-up-a-custom-domain-in-your-wranglertoml">Wrangler</a> or the <a target="_NEW" href="https://developers.cloudflare.com/api/operations/worker-domain-list-domains">API</a>.</p>
@@ -180,11 +218,15 @@ routes = [
 <p>You can make the payment page match your site with the optional <code>BRANDING</code> setting. Changes apply without
     redeploying, usually within a minute.</p>
 <ol>
-    <li>Copy <code>branding.example.json</code> to <code>branding.json</code> and edit it. Git ignores
+    <li>Copy <code>branding.example.json</code>, or <code>branding.night.example.json</code> for a dark page, to
+        <code>branding.json</code> and edit it. The Worker doesn&#39;t read these files, only what you upload. Git ignores
         <code>branding.json</code>, so updates to this project won&#39;t conflict with it.</li>
     <li>Check it: <code>npm run check-branding -- branding.json</code></li>
     <li>Upload it: <code>wrangler kv key put --binding=kv --remote BRANDING --path branding.json</code></li>
 </ol>
+<p>To try it locally first, upload it with <code>--local</code> instead of <code>--remote</code> and open a new link from
+    <code>npm run test-link</code>. To go back to the default look, delete it:
+    <code>wrangler kv key delete --binding=kv --remote BRANDING</code></p>
 <p>Every value is optional:</p>
 <table>
     <tr><th>Setting</th><th>What it does</th></tr>
@@ -201,6 +243,9 @@ routes = [
     <code>buttonColorText</code> and <code>buttonBorderRadius</code> from <code>appearance.variables</code>. Write colours
     as hex and sizes in <code>px</code>, <code>rem</code> or <code>em</code>. <code>rules</code> only affect Stripe&#39;s
     fields.</p>
+<p>Colours you set always override the theme. When you switch to <code>night</code>, remove light colours such as
+    <code>cardBackground</code>, <code>pageBackground</code> and <code>colorText</code>, or replace them with dark-theme
+    ones.</p>
 <h3 id="branding-fonts">Custom fonts</h3>
 <p>Add the font to <code>fonts</code>, then name it in <code>fontFamily</code>. There are three ways to add one:</p>
 <pre>"fonts": [
@@ -269,7 +314,6 @@ routes = [
 <h3 id="debugging">Debugging</h3>
 <ul>
     <li>Run <code>npm test</code> to run the tests. They use a mocked Stripe API and need no keys.</li>
-    <li>For <code>wrangler dev</code>, put test secrets in a <code>.dev.vars</code> file, which git ignores.</li>
     <li>Use <code>wrangler dev</code> for local testing and debugging.</li>
     <li>Use the Cloudflare dashboard&#39;s <strong>Worker Logs</strong> feature to view logs in real time if issues
         arise in production.</li>
