@@ -2,6 +2,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { inspect } from 'node:util';
 import Stripe from 'stripe';
@@ -9,6 +10,7 @@ import './cloudflare-stub.mjs';
 
 // Loaded dynamically so that the stub is in place first.
 const { default: worker, Order } = await import('../src/worker.js');
+const { contrast, parseBranding } = await import('../src/branding.js');
 const { toMinorUnits } = await import('../src/utils.js');
 
 const GATEWAY_KEY = 'gateway_key_fake';
@@ -281,9 +283,9 @@ test('only card payments are offered', async () => {
 });
 
 // Runs the page's own script against a minimal fake DOM.
-async function runPage({ confirm, replies, intent = { status: 'requires_payment_method' } }) {
+async function runPage({ confirm, replies, elements: makeElements, branding, intent = { status: 'requires_payment_method' } }) {
   stripeReply = () => [200, makeIntent(intent)];
-  const html = await (await pay()).text();
+  const html = await (await pay({}, makeEnv({ BRANDING: branding }))).text();
   const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
   const configJson = html.match(/id="payment-config">([\s\S]*?)<\/script>/)[1];
   const elements = {};
@@ -301,9 +303,10 @@ async function runPage({ confirm, replies, intent = { status: 'requires_payment_
   };
   document.getElementById('payment-config').textContent = configJson;
   vm.runInNewContext(script, {
+    console: { error() {} },
     document,
     Stripe: () => ({
-      elements: () => ({ create: () => ({ mount() {} }) }),
+      elements: makeElements ?? (() => ({ create: () => ({ mount() {}, on() {} }) })),
       confirmPayment: async () => { page.confirms++; return confirm(); },
     }),
     fetch: async () => {
@@ -681,4 +684,166 @@ test('rate-limited requests are refused before using KV or Stripe', async () => 
   await assertNotSigned(await complete(), 429);
   assert.equal(kvReads, 0);
   assert.equal(stripeCalls.length, 0);
+});
+
+// --- Branding ---
+
+const brandedPage = async (branding) => {
+  const env = makeEnv({ BRANDING: typeof branding === 'string' ? branding : JSON.stringify(branding) });
+  const response = await pay({}, env);
+  assert.equal(response.status, 200);
+  return { html: await response.text(), csp: response.headers.get('content-security-policy') };
+};
+
+test('the example branding file is valid', () => {
+  const example = readFileSync(new URL('../branding.example.json', import.meta.url), 'utf8');
+  assert.deepEqual(parseBranding(example).problems, []);
+});
+
+test('branding styles the page and is passed to Stripe', async () => {
+  const { html, csp } = await brandedPage({
+    businessName: 'Tom & Co',
+    logoUrl: 'https://cdn.example.com/logo.svg?v=2',
+    supportUrl: 'mailto:help@example.com',
+    buttonText: 'Complete order',
+    pageBackground: '#fafafa',
+    appearance: { theme: 'flat', variables: { colorPrimary: '#5b21b6', spacingUnit: '5px' }, rules: { '.Input': { color: 'red' } } },
+  });
+  assert.match(html, /<title>Pay Tom &amp; Co<\/title>/);
+  assert.match(html, /<img src="https:\/\/cdn\.example\.com\/logo\.svg\?v=2" alt="Tom &amp; Co">/);
+  assert.match(html, /href="mailto:help@example\.com"/);
+  assert.match(html, />Complete order</);
+  assert.match(html, /background: #5b21b6; color: #ffffff/);
+  assert.match(csp, /img-src [^;]* https:\/\/cdn\.example\.com\/logo\.svg;/);
+  const { appearance } = JSON.parse(html.match(/id="payment-config">([\s\S]*?)<\/script>/)[1]);
+  assert.equal(appearance.theme, 'flat');
+  assert.deepEqual(appearance.variables, { colorPrimary: '#5b21b6', spacingUnit: '5px', colorText: '#30313d' });
+  assert.deepEqual(appearance.rules, { '.Input': { color: 'red' } });
+});
+
+test('fonts load on the page and only their own addresses are allowed', async () => {
+  const { html, csp } = await brandedPage({
+    fonts: [
+      { cssSrc: 'https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap' },
+      { family: 'Brand Sans', src: 'url("https://cdn.example.com/brand.woff2")', weight: '400 700' },
+    ],
+    appearance: { variables: { fontFamily: '"Brand Sans", Inter, sans-serif' } },
+  });
+  assert.match(html, /@font-face \{ font-family: "Brand Sans"; src: url\(https:\/\/cdn\.example\.com\/brand\.woff2\); font-weight: 400 700;/);
+  assert.match(html, /font-family: "Brand Sans", Inter, sans-serif/);
+  assert.match(html, /<link rel="stylesheet" href="https:\/\/fonts\.googleapis\.com\/css2\?family=/);
+  assert.match(csp, /style-src 'nonce-\w+' https:\/\/fonts\.googleapis\.com\/css2;/);
+  assert.match(csp, /connect-src [^;]* https:\/\/fonts\.googleapis\.com\/css2;/);
+  assert.match(csp, /font-src https:\/\/cdn\.example\.com\/brand\.woff2 https:\/\/fonts\.gstatic\.com;/);
+});
+
+test('broken branding falls back to the default look and is logged', async () => {
+  const strip = (html) => html.replace(/nonce="\w+"/g, '');
+  const normal = strip(await (await pay()).text());
+  for (const branding of ['{', '[]', 'null', '"x"', 'x'.repeat(20001)]) {
+    logs = [];
+    assert.equal(strip((await brandedPage(branding)).html), normal);
+    assert.match(inspect(logs), /branding_invalid/);
+  }
+  const env = makeEnv();
+  const { get } = env.kv;
+  env.kv.get = async (key) => { if (key === 'BRANDING') throw new Error('KV down'); return get(key); };
+  assert.equal((await pay({}, env)).status, 200);
+});
+
+test('branding cannot inject markup, CSS or policy directives', async () => {
+  const attacks = [
+    '</style><script>alert(1)</script>', 'red; } body { display: none', '#fff; background: url(https://evil.test)',
+    'x"; } * { color: red', "x'), url(https://evil.test", 'https://evil.test/a;script-src *', 'javascript:alert(1)',
+    'https://evil.test/"onerror="alert(1)', 'url(https://evil.test/x) format("a"); } * { color: red', 'a\\', '\n}',
+  ];
+  const clean = (await brandedPage({ appearance: {} })).html.match(/<style[^>]*>([\s\S]*?)<\/style>/)[1];
+  for (const x of attacks) {
+    const { html, csp } = await brandedPage({
+      logoUrl: x, supportUrl: x, pageBackground: x, cardBackground: x, headerBackground: x,
+      fonts: [{ cssSrc: x }, { family: x, src: 'url(https://ok.test/a.woff2)' }, { family: 'a', src: x },
+        { family: 'a', src: `url(${x})` }, { family: 'a', src: 'url(https://ok.test/a.woff2)', weight: x }],
+      appearance: {
+        theme: x,
+        variables: {
+          colorPrimary: x, colorText: x, buttonColorBackground: x, buttonColorText: x,
+          borderRadius: x, buttonBorderRadius: x, fontSizeBase: x, fontFamily: x,
+        },
+      },
+      businessName: x, buttonText: x,
+    });
+    assert.equal(html.match(/<style[^>]*>([\s\S]*?)<\/style>/)[1], clean, x);
+    assert.equal(html.match(/<script/g).length, 3, x);
+    assert.ok(!csp.includes('evil.test'), x);
+    assert.equal(csp.match(/script-src/g).length, 1);
+    const ownMarkup = html.replace(/<script[\s\S]*?<\/script>/g, '');
+    assert.ok(!/"onerror=|href="javascript|<script/.test(ownMarkup), x);
+  }
+});
+
+test('stylesheets from any other site need an integrity hash', async () => {
+  const integrity = `sha384-${'A'.repeat(64)}`;
+  const cssSrc = 'https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.0/400.css';
+  for (const font of [
+    { cssSrc }, { cssSrc, integrity: 'sha384-short' }, { cssSrc, integrity: `${integrity}" onload="alert(1)` },
+    { cssSrc: cssSrc.replace('https', 'http'), integrity },
+    { cssSrc: 'https://fonts.googleapis.com.evil.test/css2' }, { cssSrc: 'https://fonts.googleapis.com/other' },
+  ]) {
+    const { branding, problems } = parseBranding(JSON.stringify({ fonts: [font] }));
+    assert.deepEqual(branding.fonts, [], JSON.stringify(font));
+    assert.equal(problems.length, 1);
+  }
+
+  const { html, csp } = await brandedPage({ fonts: [{ cssSrc, integrity }] });
+  assert.ok(html.includes(`<link rel="stylesheet" href="${cssSrc}" integrity="${integrity}" crossorigin="anonymous">`));
+  assert.ok(csp.includes(`${cssSrc};`));
+  assert.match(csp, /font-src https:\/\/cdn\.jsdelivr\.net;/);
+  const { fonts } = JSON.parse(html.match(/id="payment-config">([\s\S]*?)<\/script>/)[1]);
+  assert.deepEqual(fonts, [{ cssSrc }]);
+});
+
+test('unreadable colours are reported, and automatic text colours are readable', () => {
+  const check = (branding) => parseBranding(JSON.stringify(branding));
+  assert.equal(Math.round(contrast('#000', '#ffffff')), 21);
+  assert.match(check({ appearance: { variables: { colorText: '#eeeeee' } } }).problems.join(), /colorText: hard to read/);
+  assert.match(check({ appearance: { variables: { colorPrimary: '#ffff00', buttonColorText: '#ffffff' } } }).problems.join(), /buttonColorText/);
+  for (const colorPrimary of ['#ffff00', '#000000', '#777777', '#5b21b6', '#ff6600']) {
+    const { branding: { style } } = check({ appearance: { variables: { colorPrimary } } });
+    assert.ok(contrast(style.buttonText, style.buttonBackground) >= 4.5, colorPrimary);
+  }
+  for (const theme of ['stripe', 'flat', 'night']) assert.deepEqual(check({ appearance: { theme } }).problems, []);
+});
+
+test('the card form still loads if Stripe rejects the branding', async () => {
+  const attempts = [];
+  const page = await runPage({
+    confirm: paid,
+    replies: [signedReply],
+    branding: '{"businessName":"X"}',
+    elements: (options) => {
+      attempts.push(options);
+      if (options.appearance) throw new Error('Invalid appearance');
+      return { create: () => ({ mount() {}, on() {} }) };
+    },
+  });
+  assert.equal(attempts.length, 2);
+  await page.click();
+  assert.ok(page.submitted);
+});
+
+test('a card form that fails to load shows a message', async () => {
+  let fail;
+  const elements = () => ({ create: () => ({ mount() {}, on(_, fn) { fail = fn; } }) });
+  const page = await runPage({ confirm: paid, replies: [signedReply], elements });
+  fail();
+  assert.match(page.elements['payment-message'].textContent, /could not be loaded/);
+});
+
+test('appearance values of the wrong type are left out', () => {
+  const { branding, problems } = parseBranding(JSON.stringify({
+    appearance: { variables: { colorDanger: {}, spacingUnit: 4, iconColor: '#fff' }, rules: { '.Tab': 'red', '.Input': { color: null }, '.Label': { color: 'red' } } },
+  }));
+  assert.equal(problems.length, 4);
+  assert.deepEqual(Object.keys(branding.appearance.variables).sort(), ['colorPrimary', 'colorText', 'iconColor']);
+  assert.deepEqual(branding.appearance.rules, { '.Label': { color: 'red' } });
 });

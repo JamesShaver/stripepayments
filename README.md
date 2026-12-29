@@ -154,7 +154,8 @@ routes = [
 
 
 <h2 id="configuration">Configuration</h2>
-<p>Settings, in KV storage. All are required:</p>
+<p>Settings, in KV storage. All are required. (For the optional <code>BRANDING</code> setting, see
+    <a href="#branding">Branding</a>.)</p>
 <ul>
     <li><code>STRIPE_MODE</code>: <code>test</code> or <code>live</code>. The Worker refuses to run if the Stripe keys don&#39;t match, and
         never reports a test payment as real while in <code>live</code> mode. Do not offer the gateway to real customers in
@@ -175,6 +176,57 @@ routes = [
 </ul>
 <p>In <code>live</code> mode, the three Stripe values are read from <code>STRIPE_LIVE_PUBLIC</code>,
     <code>STRIPE_LIVE_SECRET</code> and <code>STRIPE_LIVE_WEBHOOK_SECRET</code> instead.</p>
+<h2 id="branding">Branding</h2>
+<p>You can make the payment page match your site with the optional <code>BRANDING</code> setting. Changes apply without
+    redeploying, usually within a minute.</p>
+<ol>
+    <li>Copy <code>branding.example.json</code> to <code>branding.json</code> and edit it. Git ignores
+        <code>branding.json</code>, so updates to this project won&#39;t conflict with it.</li>
+    <li>Check it: <code>npm run check-branding -- branding.json</code></li>
+    <li>Upload it: <code>wrangler kv key put --binding=kv --remote BRANDING --path branding.json</code></li>
+</ol>
+<p>Every value is optional:</p>
+<table>
+    <tr><th>Setting</th><th>What it does</th></tr>
+    <tr><td><code>businessName</code></td><td>Your name, shown in the header and browser tab. Up to 60 characters.</td></tr>
+    <tr><td><code>logoUrl</code></td><td>A logo to show instead of the name. Use the direct <code>https</code> address of an image, without redirects.</td></tr>
+    <tr><td><code>supportUrl</code></td><td>Adds a &quot;Need help?&quot; link. An <code>https</code> or <code>mailto:</code> address.</td></tr>
+    <tr><td><code>buttonText</code></td><td>The payment button text. Up to 40 characters.</td></tr>
+    <tr><td><code>pageBackground, cardBackground, headerBackground</code></td><td>Hex colours for our part of the page. The header uses <code>colorPrimary</code> unless you set it.</td></tr>
+    <tr><td><code>fonts</code></td><td>Up to 8 custom fonts, see below.</td></tr>
+    <tr><td><code>appearance</code></td><td>Stripe&#39;s own <a href="https://docs.stripe.com/elements/appearance-api">Appearance API</a> format: <code>theme</code> (<code>stripe</code>, <code>flat</code> or <code>night</code>), <code>inputs</code>, <code>labels</code>, <code>variables</code> and <code>rules</code>.</td></tr>
+</table>
+<p>The header, button and text around Stripe&#39;s card fields reuse <code>colorPrimary</code>, <code>colorText</code>,
+    <code>fontFamily</code>, <code>fontSizeBase</code>, <code>borderRadius</code>, <code>buttonColorBackground</code>,
+    <code>buttonColorText</code> and <code>buttonBorderRadius</code> from <code>appearance.variables</code>. Write colours
+    as hex and sizes in <code>px</code>, <code>rem</code> or <code>em</code>. <code>rules</code> only affect Stripe&#39;s
+    fields.</p>
+<h3 id="branding-fonts">Custom fonts</h3>
+<p>Add the font to <code>fonts</code>, then name it in <code>fontFamily</code>. There are three ways to add one:</p>
+<pre>"fonts": [
+  { "cssSrc": "https://fonts.googleapis.com/css2?family=Inter:wght@400;600" },
+  { "cssSrc": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.0/400.css", "integrity": "sha384-..." },
+  { "family": "Brand Sans", "src": "url(https://www.example.com/brand.woff2)", "weight": "400" }
+]</pre>
+<ul>
+    <li><strong>Google Fonts:</strong> use the stylesheet link. It needs no hash, because Google varies the file per
+        browser.</li>
+    <li><strong>A stylesheet from any other site</strong>, such as jsDelivr, cdnjs or your own: link to an exact version and
+        add an <code>integrity</code> hash. The browser then refuses the file if it ever changes, which matters because a
+        stylesheet can alter anything on the payment page. Leave the hash out and <code>npm run check-branding</code> tells
+        you what to add. The font files must be on the same site as the stylesheet.</li>
+    <li><strong>A font file:</strong> link to it directly, from a CDN or your own site. Add one entry per weight.</li>
+</ul>
+<p>Things to know about fonts:</p>
+<ul>
+    <li>Your customers&#39; browsers contact whichever site hosts the font, which may matter for your privacy policy.</li>
+    <li>If you host the files yourself, the server must send <code>Access-Control-Allow-Origin: *</code>.</li>
+    <li>If the font works in the header but not in Stripe&#39;s card fields, look for <code>Failed to load CSS file</code> in
+        the browser console. Stripe refuses some stylesheets that browsers accept, for example ones with
+        <code>text-rendering</code> inside <code>@font-face</code>. Link to the font files directly instead.</li>
+</ul>
+<p>A mistake in the branding never stops payments. Invalid values are left out and logged as
+    <code>branding_invalid</code>.</p>
 <h2 id="alerts">Alerts</h2>
 <p>Resellerclub is told about a payment by the customer&#39;s browser, so some situations need you to act:</p>
 <ul>

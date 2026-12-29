@@ -61,6 +61,9 @@ Run `npm ci` first, because dependencies have changed.
 
 ### Added
 
+- Optional branding: name, logo, colours, custom fonts and Stripe's Appearance API, through the `BRANDING` setting. See the
+  README.
+- A clear message when Stripe's card form can't be loaded.
 - Continuous integration (tests, build and dependency audit) and weekly Dependabot updates for npm and GitHub Actions.
 - Alerts for payments that never reached ResellerClub, refunds of reported payments, and disputes.
 - Rate limiting per IP address, and cancellation of a payment after 10 declined attempts.

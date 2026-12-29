@@ -33,3 +33,6 @@ lerna-debug.log*
 # misc
 .DS_Store
 ISSUES.md
+
+# your own branding, copied from branding.example.json
+/branding.json

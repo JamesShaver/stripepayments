@@ -1,6 +1,7 @@
 import { Stripe } from 'stripe';
 import { logEvent, sendAlert } from './log.js';
 import { MAX_DECLINES } from './order.js';
+import { cspSources, fontLinks, pageCss, pageFooter, pageHeader, parseBranding } from './branding.js';
 import { GenHash, md5, safeEqual, escapeHtml, jsonForScript, toMinorUnits } from './utils.js';
 
 export { Order } from './order.js';
@@ -19,21 +20,6 @@ const WEBHOOK_EVENTS = new Set([
   'payment_intent.succeeded', 'payment_intent.payment_failed', 'charge.refunded', 'charge.dispute.created',
 ]);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-
-// Kept in the page so that it loads nothing from other companies except Stripe.js.
-const PAGE_CSS = `
-  :root { --brand: #0d6efd; --action: #198754; --text: #212529; --border: #dee2e6; }
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 16px; color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
-  .card { max-width: 640px; margin: 0 auto; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
-  h1 { margin: 0; padding: 16px; background: var(--brand); color: #fff; font-size: 20px; }
-  form { padding: 16px; }
-  button { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; width: 100%; margin-top: 16px;
-    padding: 14px 16px; border: 0; border-radius: 6px; background: var(--action); color: #fff; font: inherit; cursor: pointer; }
-  button:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
-  button:disabled { opacity: .65; cursor: default; }
-  #payment-message { margin: 16px 0 0; padding: 12px 16px; border-radius: 6px; background: #f8d7da; color: #58151c; }
-`;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -90,6 +76,17 @@ async function loadConfig(env) {
     redirectHosts: allowedHosts,
     stripe: new Stripe(secretKey, { httpClient: Stripe.createFetchHttpClient() }),
   };
+}
+
+// Branding is optional and only cosmetic, so nothing here may stop a payment.
+async function loadBranding(env) {
+  const raw = await env.kv.get('BRANDING').catch(() => {
+    logEvent('warn', 'branding_unavailable');
+    return null;
+  });
+  const { branding, problems } = parseBranding(raw);
+  if (problems.length) logEvent('warn', 'branding_invalid', { problems });
+  return branding;
 }
 
 // Test and live orders are kept apart, so a test payment can't affect a real one.
@@ -219,6 +216,7 @@ async function handlePaymentPage(request, env) {
     throw new HttpError(409, 'This payment was cancelled. Please start the payment again.');
   }
 
+  const branding = await loadBranding(env);
   const nonce = GenHash(24);
   const pageConfig = {
     publishableKey: config.publicKey,
@@ -227,6 +225,9 @@ async function handlePaymentPage(request, env) {
     paidIntentId: ['succeeded', 'processing'].includes(paymentIntent.status) ? paymentIntent.id : null,
     // Validated above for this request and also enforced by the form-action CSP directive.
     returnUrl: redirectUrl.href,
+    appearance: branding.appearance,
+    // `integrity` is for our own page and is not part of Stripe's format.
+    fonts: branding.fonts.map(({ integrity, ...font }) => font),
   };
   const displayAmount = `${escapeHtml(p.sellingcurrencyamount)} ${escapeHtml(config.currency.toUpperCase())}`;
 
@@ -235,22 +236,23 @@ async function handlePaymentPage(request, env) {
     <head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>Pay Securely through Stripe</title>
+      <title>${branding.businessName ? `Pay ${escapeHtml(branding.businessName)}` : 'Pay Securely through Stripe'}</title>
       <script src="https://js.stripe.com/endive/stripe.js"></script>
-      <style nonce="${nonce}">${PAGE_CSS}</style>
+      ${fontLinks(branding)}<style nonce="${nonce}">${pageCss(branding)}</style>
     </head>
     <body>
       <main class="card">
-        <h1>Pay securely with Stripe</h1>
+        <header>${pageHeader(branding)}</header>
         <form id="payment-form">
           <div id="payment-element"></div>
           <button id="submit" type="submit">
-            <span id="button-text">Pay now</span>
+            <span id="button-text">${escapeHtml(branding.buttonText)}</span>
             <span>Amount: ${displayAmount}</span>
           </button>
           <p id="payment-message" role="alert" hidden></p>
         </form>
       </main>
+      ${pageFooter(branding)}
       <script type="application/json" id="payment-config">${jsonForScript(pageConfig)}</script>
       <script nonce="${nonce}">
         const config = JSON.parse(document.getElementById('payment-config').textContent);
@@ -261,8 +263,23 @@ async function handlePaymentPage(request, env) {
         let elements;
         if (!paidIntentId) {
           stripe = Stripe(config.publishableKey);
-          elements = stripe.elements({ clientSecret: config.clientSecret });
-          elements.create('payment').mount('#payment-element');
+          const { appearance, fonts } = config;
+          try {
+            mountCardForm(appearance && { appearance, fonts });
+          } catch (err) {
+            // Stripe rejected the branding outright. Taking the payment matters more.
+            console.error(err);
+            mountCardForm();
+          }
+        }
+
+        function mountCardForm(branding) {
+          elements = stripe.elements({ clientSecret: config.clientSecret, ...branding });
+          const card = elements.create('payment');
+          card.on('loaderror', () => {
+            showMessage('The card form could not be loaded. Please reload this page to try again.');
+          });
+          card.mount('#payment-element');
         }
 
         function showMessage(text) {
@@ -353,13 +370,15 @@ async function handlePaymentPage(request, env) {
     </body>
     </html>`;
 
+  const allowed = cspSources(branding);
   const csp = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}' https://js.stripe.com https://*.js.stripe.com`,
     "frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com",
-    "connect-src 'self' https://api.stripe.com",
-    `style-src 'nonce-${nonce}'`,
-    "img-src https://*.stripe.com data:",
+    ["connect-src 'self' https://api.stripe.com", ...allowed.connect].join(' '),
+    [`style-src 'nonce-${nonce}'`, ...allowed.style].join(' '),
+    ...(allowed.font.length ? [['font-src', ...allowed.font].join(' ')] : []),
+    ['img-src https://*.stripe.com data:', ...allowed.img].join(' '),
     `form-action ${redirectUrl.origin}`,
     "frame-ancestors 'none'",
     "base-uri 'none'",
