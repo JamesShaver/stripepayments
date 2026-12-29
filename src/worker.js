@@ -20,6 +20,10 @@ const WEBHOOK_EVENTS = new Set([
   'payment_intent.succeeded', 'payment_intent.payment_failed', 'charge.refunded', 'charge.dispute.created',
 ]);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+// Where ResellerClub takes the signed response: customer payments, then sub-reseller payments.
+const REDIRECT_HOSTS = ['payments.foundationapi.com', 'manage.resellerclub.com'];
+// Stands in for ResellerClub with `npm run test-link`. Only accepted on localhost in test mode.
+const LOCAL_TEST_REDIRECT_HOST = 'httpbin.org';
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -48,10 +52,9 @@ async function loadConfig(env) {
   const secretKey = env[`${prefix}_SECRET`];
   const webhookSecret = env[`${prefix}_WEBHOOK_SECRET`];
   const gatewayKey = env.RC_PAYMENT_GATEWAY_KEY;
-  const [publicKey, currency, redirectHosts] = await Promise.all([
+  const [publicKey, currency] = await Promise.all([
     env.kv.get(`${prefix}_PUBLIC`),
     env.kv.get('RC_CURRENCY'),
-    env.kv.get('RC_ALLOWED_REDIRECT_HOSTS'),
   ]);
   if (!publicKey || !currency) {
     throw new Error(`Missing required KV settings (${prefix}_PUBLIC, RC_CURRENCY)`);
@@ -62,10 +65,6 @@ async function loadConfig(env) {
   if (!publicKey.startsWith(`pk_${mode}_`) || !new RegExp(`^[sr]k_${mode}_`).test(secretKey)) {
     throw new Error(`Stripe keys do not match STRIPE_MODE "${mode}"`);
   }
-  const allowedHosts = (redirectHosts || '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
-  if (!allowedHosts.length || !allowedHosts.every(h => /^[a-z0-9.-]+(:\d+)?$/.test(h))) {
-    throw new Error('KV setting RC_ALLOWED_REDIRECT_HOSTS must be a comma-separated list of hostnames');
-  }
   return {
     mode,
     livemode: mode === 'live',
@@ -73,7 +72,6 @@ async function loadConfig(env) {
     publicKey,
     gatewayKey,
     currency: currency.trim().toLowerCase(),
-    redirectHosts: allowedHosts,
     stripe: new Stripe(secretKey, { httpClient: Stripe.createFetchHttpClient() }),
   };
 }
@@ -99,9 +97,9 @@ async function checkRateLimit(request, env) {
   if (!success) throw new HttpError(429, 'Too many requests. Please wait a minute and try again.');
 }
 
-// Only allow https redirects to an allowlisted host. `url.host` includes any
-// non-default port, so another port must be listed explicitly ("host:8443").
-function validateRedirectUrl(raw, allowedHosts) {
+// Only allow https redirects to a known host. `url.host` includes any
+// non-default port, so other ports are refused.
+function validateRedirectUrl(raw, isLocalTest) {
   let url;
   try {
     url = new URL(raw);
@@ -109,7 +107,10 @@ function validateRedirectUrl(raw, allowedHosts) {
     return null;
   }
   if (url.protocol !== 'https:' || url.username || url.password) return null;
-  if (!allowedHosts.includes(url.host)) return null;
+  if (!REDIRECT_HOSTS.includes(url.host) && !(isLocalTest && url.host === LOCAL_TEST_REDIRECT_HOST)) {
+    logEvent('warn', 'redirect_host_rejected', { host: clip(url.host) });
+    return null;
+  }
   if (url.href.length > META_MAX) return null;
   return url;
 }
@@ -160,7 +161,8 @@ async function handlePaymentPage(request, env) {
     throw new HttpError(400, 'Unsupported currency');
   }
 
-  const redirectUrl = validateRedirectUrl(redirecturl, config.redirectHosts);
+  const isLocalTest = !config.livemode && LOCAL_HOSTS.has(new URL(request.url).hostname);
+  const redirectUrl = validateRedirectUrl(redirecturl, isLocalTest);
   if (!redirectUrl) throw new HttpError(400, 'Invalid redirect URL');
 
   const amount = toMinorUnits(p.sellingcurrencyamount, config.currency);
@@ -223,7 +225,7 @@ async function handlePaymentPage(request, env) {
     clientSecret: paymentIntent.client_secret,
     // Set when a paid order's link is opened again: the page then finishes the order instead of taking a card.
     paidIntentId: ['succeeded', 'processing'].includes(paymentIntent.status) ? paymentIntent.id : null,
-    // Validated above for this request and also enforced by the form-action CSP directive.
+    // Validated above for this request.
     returnUrl: redirectUrl.href,
     appearance: branding.appearance,
     // `integrity` is for our own page and is not part of Stripe's format.
@@ -379,7 +381,9 @@ async function handlePaymentPage(request, env) {
     [`style-src 'nonce-${nonce}'`, ...allowed.style].join(' '),
     ...(allowed.font.length ? [['font-src', ...allowed.font].join(' ')] : []),
     ['img-src https://*.stripe.com data:', ...allowed.img].join(' '),
-    `form-action ${redirectUrl.origin}`,
+    // Not limited to the redirect host: browsers also apply this to redirects, and ResellerClub sends the customer
+    // on to a control panel whose address we can't know. The form's own address is validated by the Worker.
+    'form-action https: http:',
     "frame-ancestors 'none'",
     "base-uri 'none'",
     "object-src 'none'",

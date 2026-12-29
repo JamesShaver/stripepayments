@@ -10,9 +10,8 @@ Do steps 1 to 5 before sending customers to the new version. The README describe
 
 Run `npm ci` first, because dependencies have changed.
 
-1. Set the KV settings: `STRIPE_MODE` (`test` or `live`), `RC_CURRENCY`, `RC_ALLOWED_REDIRECT_HOSTS`, and
-   `STRIPE_TEST_PUBLIC` or `STRIPE_LIVE_PUBLIC`. List hostnames only, without `https://`, and include the port if it
-   isn't 443 (`panel.example.com,panel.example.com:8443`).
+1. Set the KV settings: `STRIPE_MODE` (`test` or `live`), `RC_CURRENCY`, and `STRIPE_TEST_PUBLIC` or
+   `STRIPE_LIVE_PUBLIC`.
 2. **Create new keys.** Secrets are no longer read from KV, and any key that was stored there should be replaced. Use a
    restricted Stripe key with PaymentIntents: Write and Charges: Read, and a new ResellerClub gateway key. Store them with
    `wrangler secret put` as `STRIPE_TEST_SECRET` or `STRIPE_LIVE_SECRET`, and `RC_PAYMENT_GATEWAY_KEY`.
@@ -30,8 +29,9 @@ Run `npm ci` first, because dependencies have changed.
 ### Changed
 
 - **Breaking:** the payment page is only served at `/pay`. Other paths return 404.
-- **Breaking:** the Worker refuses to run if `STRIPE_MODE` is missing or doesn't match the Stripe keys, or if
-  `RC_ALLOWED_REDIRECT_HOSTS` is missing or malformed.
+- **Breaking:** the Worker refuses to run if `STRIPE_MODE` is missing or doesn't match the Stripe keys.
+- **Breaking:** customers are only sent back to `payments.foundationapi.com` and `manage.resellerclub.com`. The
+  `RC_ALLOWED_REDIRECT_HOSTS` setting is no longer used.
 - **Breaking:** requests must include `resellerCurrency`, and it must match `RC_CURRENCY`.
 - **Breaking:** requests with a `|` in a signed field, such as the description, are rejected.
 - **Breaking:** the Stripe secret key and ResellerClub key are read from Worker secrets instead of KV.
@@ -55,7 +55,7 @@ Run `npm ci` first, because dependencies have changed.
 - Refunded, partly refunded and disputed payments are never reported as paid.
 - If the card was charged but the order could not be completed, the page retries, then lets the customer finish
   the order without paying again.
-- Redirect URLs are checked against the allowlist including the port.
+- Redirect URLs are checked against the allowed hosts, including the port.
 - UGX and ISK amounts follow Stripe's rules. UGX was previously undercharged by a factor of 100.
 - Malformed and oversized requests are rejected before any KV or Stripe call.
 - Logs are structured and no longer contain Stripe client secrets.

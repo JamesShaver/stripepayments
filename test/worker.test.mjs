@@ -63,7 +63,6 @@ function makeEnv(overrides = {}) {
     STRIPE_MODE: 'test',
     STRIPE_TEST_PUBLIC: 'pk_test_fake',
     RC_CURRENCY: 'usd',
-    RC_ALLOWED_REDIRECT_HOSTS: 'rc.example',
   };
   const secrets = {
     STRIPE_TEST_SECRET: 'sk_test_fake',
@@ -139,7 +138,7 @@ function payUrl({ order = {}, unsigned = {}, base = 'https://pay.test/pay' } = {
   const fields = { ...ORDER, ...order };
   const query = {
     ...fields,
-    redirecturl: 'https://rc.example/cb',
+    redirecturl: 'https://payments.foundationapi.com/cb',
     resellerCurrency: 'USD',
     checksum: md5([...SIGNED.map((k) => fields[k]), GATEWAY_KEY].join('|')),
     ...unsigned,
@@ -193,7 +192,8 @@ test('a valid link serves the payment page for the right amount', async () => {
   assert.equal(stripeCalls[0].body.get('amount'), '10000');
   assert.equal(stripeCalls[0].body.get('currency'), 'usd');
   const csp = response.headers.get('content-security-policy');
-  assert.match(csp, /form-action https:\/\/rc\.example;/);
+  // A single host here would block ResellerClub's own redirect to the customer's control panel.
+  assert.match(csp, /form-action https: http:;/);
   assert.ok(!csp.includes('unsafe-inline'));
   const html = await response.text();
   const loaded = [...html.matchAll(/(?:src|href)="(https?:[^"]+)"/g)].map((m) => new URL(m[1]).host);
@@ -342,7 +342,7 @@ test('the page retries a temporary failure by itself', async () => {
   const page = await runPage({ confirm: paid, replies: [[503, { error: 'later' }], [0], signedReply] });
   await page.click();
   assert.equal(page.confirms, 1);
-  assert.equal(page.submitted?.action, 'https://rc.example/cb');
+  assert.equal(page.submitted?.action, 'https://payments.foundationapi.com/cb');
 });
 
 test('after a longer outage the button finishes the order without paying again', async () => {
@@ -383,23 +383,28 @@ test('a declined card can be tried again, and an already-paid intent is finished
 
 // --- redirect target ---
 
-test('a missing, blank or malformed allowlist stops the Worker', async () => {
-  for (const hosts of [null, '', ' , ', 'https://rc.example', 'rc.example;x']) {
-    const env = makeEnv({ RC_ALLOWED_REDIRECT_HOSTS: hosts });
-    assert.equal((await pay({}, env)).status, 500, String(hosts));
-  }
-});
-
-test('only listed hosts and ports are accepted', async () => {
+test('only ResellerClub addresses are accepted, on the standard port', async () => {
   for (const redirecturl of [
-    'https://evil.test/', 'https://rc.example.evil.test/', 'https://rc.example:8443/', 'http://rc.example/',
-    'https://a;sandbox;x/', 'https://user@rc.example/', 'javascript:alert(1)', '',
+    'https://evil.test/', 'https://payments.foundationapi.com.evil.test/', 'https://payments.foundationapi.com:8443/',
+    'http://payments.foundationapi.com/', 'https://user@payments.foundationapi.com/', 'https://foundationapi.com/',
+    'https://other.foundationapi.com/', 'https://a;sandbox;x/', 'javascript:alert(1)', '',
   ]) {
     assert.equal((await pay({ unsigned: { redirecturl } })).status, 400, redirecturl);
   }
-  const env = makeEnv({ RC_ALLOWED_REDIRECT_HOSTS: 'other.example, RC.example:8443' });
-  assert.equal((await pay({ unsigned: { redirecturl: 'https://rc.example:8443/x' } }, env)).status, 200);
-  assert.equal((await pay({}, env)).status, 400);
+  assert.equal(stripeCalls.length, 0);
+  assert.match(inspect(logs), /redirect_host_rejected.*evil\.test/);
+  assert.equal((await pay({ unsigned: { redirecturl: 'https://manage.resellerclub.com/cb' } })).status, 200);
+});
+
+test('the local testing address is refused when deployed or in live mode', async () => {
+  const unsigned = { redirecturl: 'https://httpbin.org/post' };
+  const base = 'http://localhost:8787/pay';
+  assert.equal((await pay({ unsigned })).status, 400);
+  const live = makeEnv({
+    STRIPE_MODE: 'live', STRIPE_LIVE_PUBLIC: 'pk_live_fake', STRIPE_LIVE_SECRET: 'rk_live_fake', STRIPE_LIVE_WEBHOOK_SECRET: 'whsec_live',
+  });
+  assert.equal((await pay({ unsigned, base }, live)).status, 400);
+  assert.equal((await pay({ unsigned, base })).status, 200);
 });
 
 // --- request fields ---
@@ -545,17 +550,17 @@ test('a cancelled payment is not offered again', async () => {
 });
 
 test('each opening returns to its own validated URL', async () => {
-  assert.match(await (await pay()).text(), /"returnUrl":"https:\/\/rc\.example\/cb"/);
-  const other = await pay({ unsigned: { redirecturl: 'https://rc.example/other' } });
+  assert.match(await (await pay()).text(), /"returnUrl":"https:\/\/payments\.foundationapi\.com\/cb"/);
+  const other = await pay({ unsigned: { redirecturl: 'https://payments.foundationapi.com/other' } });
   assert.equal(other.status, 200);
-  assert.match(await other.text(), /"returnUrl":"https:\/\/rc\.example\/other"/);
+  assert.match(await other.text(), /"returnUrl":"https:\/\/payments\.foundationapi\.com\/other"/);
 });
 
 test('reopening a paid link finishes the order without asking for a card', async () => {
   const page = await runPage({ intent: {}, confirm: () => assert.fail('must not confirm'), replies: [signedReply] });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(page.confirms, 0);
-  assert.equal(page.submitted?.action, 'https://rc.example/cb');
+  assert.equal(page.submitted?.action, 'https://payments.foundationapi.com/cb');
 });
 
 // --- Signing ---
@@ -740,7 +745,7 @@ test('npm run test-link creates a link that the Worker accepts', async () => {
     writeFileSync(join(folder, '.dev.vars'), `RC_PAYMENT_GATEWAY_KEY=${GATEWAY_KEY}\r\n`);
     const script = fileURLToPath(new URL('../scripts/test-link.mjs', import.meta.url));
     const link = execFileSync(process.execPath, [script, '12.50'], { cwd: folder, encoding: 'utf8' }).trim();
-    const response = await worker.fetch(new Request(link), makeEnv({ RC_ALLOWED_REDIRECT_HOSTS: 'httpbin.org' }));
+    const response = await worker.fetch(new Request(link), makeEnv());
     assert.equal(response.status, 200);
     assert.equal(stripeCalls[0].body.get('amount'), '1250');
   } finally {

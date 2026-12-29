@@ -53,8 +53,7 @@
 <p>Settings are stored in KV:</p>
 <pre>wrangler kv key put --binding=kv --remote STRIPE_MODE "test"
 wrangler kv key put --binding=kv --remote STRIPE_TEST_PUBLIC "your-stripe-public-key"
-wrangler kv key put --binding=kv --remote RC_CURRENCY "usd"
-wrangler kv key put --binding=kv --remote RC_ALLOWED_REDIRECT_HOSTS "your-control-panel-domain.com"</pre>
+wrangler kv key put --binding=kv --remote RC_CURRENCY "usd"</pre>
 <p>Secrets are stored as Worker secrets, never in KV. Each command asks for the value, so it doesn&#39;t end up in your
     shell history:</p>
 <pre>wrangler secret put STRIPE_TEST_SECRET
@@ -122,8 +121,7 @@ wrangler secret put ALERT_WEBHOOK_URL   # optional, see Alerts</pre>
 <pre>npm ci
 npx wrangler kv key put --binding=kv --local STRIPE_MODE test
 npx wrangler kv key put --binding=kv --local STRIPE_TEST_PUBLIC "pk_test_..."
-npx wrangler kv key put --binding=kv --local RC_CURRENCY usd
-npx wrangler kv key put --binding=kv --local RC_ALLOWED_REDIRECT_HOSTS httpbin.org</pre></li>
+npx wrangler kv key put --binding=kv --local RC_CURRENCY usd</pre></li>
     <li>Forward Stripe&#39;s events to your computer, and leave this running. The quotes are needed in PowerShell:
 <pre>stripe login
 stripe listen --events "payment_intent.succeeded,payment_intent.payment_failed,charge.refunded,charge.dispute.created" --forward-to http://127.0.0.1:8787/webhook</pre></li>
@@ -135,7 +133,7 @@ RC_PAYMENT_GATEWAY_KEY=local-test-key</pre></li>
     <li>In a second terminal, run <code>npx wrangler dev</code>. Restart it whenever you change <code>.dev.vars</code>.</li>
     <li>In a third terminal, run <code>npm run test-link</code> and open the link it prints. It is signed with the key in
         <code>.dev.vars</code>, and each link is a new order. After payment, httpbin.org stands in for Resellerclub and shows
-        what it would have received.</li>
+        what it would have received. The Worker only accepts that address on localhost in test mode.</li>
 </ol>
 <p>Use any future expiry date and any CVC:</p>
 <table>
@@ -201,9 +199,12 @@ routes = [
     <li><code>STRIPE_TEST_PUBLIC</code>: Your Stripe public key.</li>
     <li><code>RC_CURRENCY</code>: The ISO currency code your Resellerclub selling amounts are in (e.g. <code>usd</code>). Resellerclub does
         not sign the currency, so only offer this gateway for that one currency.</li>
-    <li><code>RC_ALLOWED_REDIRECT_HOSTS</code>: Comma-separated hostnames Resellerclub may redirect back to (your control panel / brand
-        domain), without <code>https://</code>. Include the port if it isn&#39;t 443.</li>
 </ul>
+<p>The Worker only sends customers back to <code>payments.foundationapi.com</code> (customer payments) and
+    <code>manage.resellerclub.com</code> (sub-reseller payments), the addresses Resellerclub used in our testing on
+    2026-12-29. If a payment page says <strong>Invalid redirect URL</strong>, the Worker&#39;s log shows the refused address as
+    <code>redirect_host_rejected</code>. Check with Resellerclub that the address is theirs before adding it to
+    <code>REDIRECT_HOSTS</code> in <code>src/worker.js</code>.</p>
 <p>Secrets, set with <code>wrangler secret put</code>:</p>
 <ul>
     <li><code>STRIPE_TEST_SECRET</code>: Your Stripe secret or restricted key.</li>
