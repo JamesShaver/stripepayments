@@ -14,7 +14,7 @@
     "stripe": "^23.4.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261024.1",
+    "@cloudflare/workers-types": "^5.20261225.1",
     "wrangler": "^4.153.0"
   },
   "overrides": {
