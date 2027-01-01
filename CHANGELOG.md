@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2027-01-01
 
 Security hardening. **This release has breaking changes: follow the upgrade steps before deploying.**
 
