@@ -38,10 +38,16 @@ export async function sendAlert(env, event, title, message, details = {}) {
   return delivered.includes(true);
 }
 
+// One plain address, without a display name.
+const EMAIL_ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+
 async function sendEmail(env, { to, from }, subject, text) {
   if (!env.ALERT_EMAIL) return 'send_email is not enabled in wrangler.toml';
   if (!from) return 'ALERT_EMAIL_FROM is not set';
-  await env.ALERT_EMAIL.send({ to, from, subject, text });
+  // Cloudflare only says that something is invalid, not which address.
+  if (!EMAIL_ADDRESS.test(to.trim())) return 'ALERT_EMAIL_TO is not a valid address';
+  if (!EMAIL_ADDRESS.test(from.trim())) return 'ALERT_EMAIL_FROM is not a valid address';
+  await env.ALERT_EMAIL.send({ to: to.trim(), from: from.trim(), subject, text });
   return null;
 }
 

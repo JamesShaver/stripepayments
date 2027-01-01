@@ -72,7 +72,8 @@ wrangler secret put ALERT_WEBHOOK_URL   # optional, see Alerts</pre>
     until its secret is set.</p>
 <ol>
     <li>In the Stripe dashboard, add a webhook endpoint for <code>https://your-worker-address/webhook</code>. Use the same
-        mode, test or live, as <code>STRIPE_MODE</code>, and choose snapshot events if asked.</li>
+        mode, test or live, as <code>STRIPE_MODE</code>, and choose the <strong>Snapshot</strong> payload style,
+        not Thin. If the event names start with <code>v1.</code>, it is set to Thin.</li>
     <li>Select these events: <code>payment_intent.succeeded</code>, <code>payment_intent.payment_failed</code>,
         <code>charge.refunded</code> and <code>charge.dispute.created</code>.</li>
     <li>Store the endpoint&#39;s signing secret (<code>whsec_...</code>) with
@@ -112,6 +113,22 @@ wrangler secret put ALERT_WEBHOOK_URL   # optional, see Alerts</pre>
     <li>After the payment is confirmed, the Worker will generate the checksum and redirect the user back to
         Resellerclub.</li>
 </ul>
+<h4 id="going-live">3. <strong>Go live</strong></h4>
+<p>Keep the gateway hidden from customers until the last step. In <code>test</code> mode, test cards add real credit in
+    Resellerclub.</p>
+<ol>
+    <li>In Stripe&#39;s live mode, create a second webhook endpoint with the same address, the same four events and the
+        <strong>Snapshot</strong> payload style. It has its own signing secret.</li>
+    <li>Save the live values, all from the same Stripe account:
+<pre>wrangler kv key put --binding=kv --remote STRIPE_LIVE_PUBLIC "pk_live_..."
+wrangler secret put STRIPE_LIVE_SECRET
+wrangler secret put STRIPE_LIVE_WEBHOOK_SECRET</pre></li>
+    <li>Switch over, and wait about a minute: <code>wrangler kv key put --binding=kv --remote STRIPE_MODE live</code></li>
+    <li>Make a small payment with your own card, then refund it in Stripe. On the webhook&#39;s page in Stripe,
+        <code>payment_intent.succeeded</code> and <code>charge.refunded</code> must both show <code>200</code>. Payments work even
+        when the webhook doesn&#39;t, but you would get no alerts.</li>
+    <li>Remove the credit in Resellerclub, then show the gateway to customers.</li>
+</ol>
 <h3 id="5-local-development">5. Test locally</h3>
 <p>You can test everything except the return to Resellerclub on your own computer, without deploying. You need a Stripe
     account in test mode and the <a href="https://docs.stripe.com/cli/install">Stripe CLI</a>. Run every command from the
@@ -283,12 +300,17 @@ routes = [
     the Workers Free plan.</p>
 <ol>
     <li>In the Cloudflare dashboard, go to <strong>Compute &gt; Email Service &gt; Email Sending</strong>, select
-        <strong>Onboard Domain</strong> and choose your domain. Cloudflare adds the DNS records.</li>
+        <strong>Onboard Domain</strong> and enter a <strong>subdomain used only for alerts</strong>, such as
+        <code>alerts.example.com</code>. Cloudflare adds the DNS records to that subdomain, so your regular email isn&#39;t
+        affected.</li>
     <li>Go to <strong>Compute &gt; Email Service &gt; Email Routing &gt; Destination Addresses</strong>, add the address that
-        should receive alerts, and select the link in the email Cloudflare sends you.</li>
-    <li>Set both addresses. <code>ALERT_EMAIL_FROM</code> can be any address on the domain from step 1:
+        should receive alerts, and select the link in the email Cloudflare sends you. This is separate from step 1, which
+        only covers the address alerts come from. You don&#39;t need any routing rules. If your domain already receives
+        email somewhere else, don&#39;t let Cloudflare replace its MX records.</li>
+    <li>Set both addresses. <code>ALERT_EMAIL_FROM</code> can be any address on exactly the subdomain from step 1, and
+        doesn&#39;t need a mailbox:
 <pre>wrangler kv key put --binding=kv --remote ALERT_EMAIL_TO "you@example.com"
-wrangler kv key put --binding=kv --remote ALERT_EMAIL_FROM "alerts@example.com"</pre></li>
+wrangler kv key put --binding=kv --remote ALERT_EMAIL_FROM "payments@alerts.example.com"</pre></li>
     <li>In <code>wrangler.toml</code>, remove the <code># </code> in front of <code>[[send_email]]</code> and
         <code>name = &quot;ALERT_EMAIL&quot;</code>, then run <code>wrangler deploy</code>.</li>
     <li>Test it: with <code>STRIPE_MODE</code> set to <code>test</code>, pay with the dispute card
@@ -312,8 +334,20 @@ wrangler kv key put --binding=kv --remote ALERT_EMAIL_FROM "alerts@example.com"<
     <li><code>payment_disputed</code>: A customer disputed a payment. Respond in the Stripe dashboard, and don&#39;t approve the
         order in Resellerclub until the dispute is settled.</li>
 </ul>
-<p>If every method you set up fails, the Worker tries again later. The reason is logged as <code>alert_delivery_failed</code>,
-    for example <code>E_RECIPIENT_PLAN_RESTRICTED</code> when the receiving address has not been verified.</p>
+<p>If every method you set up fails, the Worker tries again later.</p>
+<h3 id="alerts-troubleshooting">If an alert doesn&#39;t arrive</h3>
+<p>Run <code>wrangler tail</code>, then resend the <code>charge.dispute.created</code> event from your webhook&#39;s page in the
+    Stripe dashboard, which needs no new payment. Look for <code>alert_delivery_failed</code> and its
+    <code>reason</code>:</p>
+<table>
+    <tr><th>Reason</th><th>Fix</th></tr>
+    <tr><td><code>send_email is not enabled in wrangler.toml</code></td><td>Do step 4, including the deploy.</td></tr>
+    <tr><td><code>... is not set</code> or <code>... is not a valid address</code></td><td>Save that setting again as one plain address, without a name.</td></tr>
+    <tr><td><code>E_RECIPIENT_PLAN_RESTRICTED</code></td><td>Verify the receiving address (step 2).</td></tr>
+    <tr><td><code>E_SENDER_DOMAIN_NOT_AVAILABLE</code></td><td><code>ALERT_EMAIL_FROM</code> is not on the subdomain from step 1.</td></tr>
+    <tr><td>No <code>alert_delivery_failed</code></td><td>Check that <code>ALERT_EMAIL_TO</code> is set and that <code>ALERT_EMAIL_FROM</code> is on
+        exactly the subdomain from step 1. Then check your spam folder and the Activity log under Email Sending.</td></tr>
+</table>
 
 <h2 id="security">Security</h2>
 <ul>
@@ -337,11 +371,21 @@ wrangler kv key put --binding=kv --remote ALERT_EMAIL_FROM "alerts@example.com"<
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3 id="common-issues">Common Issues</h3>
 <ul>
-    <li><strong>Invalid Checksum</strong>: If you&#39;re encountering an invalid checksum error, make sure the checksum
-        generated by Resellerclub matches the expected checksum in your Worker. The MD5 hash must include the correct
-        values in the correct order.</li>
-    <li><strong>Payment Failures</strong>: If the payment fails in Stripe, ensure your Stripe API keys are correct and
-        that your Stripe account is in test mode if you are testing.</li>
+    <li><strong>Not found</strong>: The Gateway URL in Resellerclub must end in <code>/pay</code>, with no slash after it.</li>
+    <li><strong>Invalid request signature</strong>: <code>RC_PAYMENT_GATEWAY_KEY</code> is not the key shown in
+        Resellerclub&#39;s gateway settings.</li>
+    <li><strong>An internal error occurred</strong>: Usually a missing or wrong setting. Compare
+        <code>wrangler kv key list --binding=kv --remote</code> and <code>wrangler secret list</code> with
+        <a href="#configuration">Configuration</a>. They show names only. <code>wrangler tail</code> shows the exact reason.
+        Values in <code>.dev.vars</code> or saved with <code>--local</code> are not used once deployed.</li>
+    <li><strong>The webhook shows 400</strong>: The response says why. <code>Invalid signature</code> means the signing secret is not
+        the one for that endpoint. <code>Unsupported event format</code> means the endpoint uses the Thin payload style: create a
+        new one with Snapshot, and store its signing secret. Once you are live, events from your test endpoint always show
+        400.</li>
+    <li><strong>The card form could not be loaded</strong>: Check that the public key and the secret key come from the same
+        Stripe account or sandbox.</li>
+    <li><strong>The payment service is temporarily unavailable</strong>: Stripe refused the request or could not be reached. Check that
+        the secret key is valid and has the permissions listed under <a href="#settings-and-secrets">Settings and secrets</a>.</li>
 </ul>
 <h3 id="debugging">Debugging</h3>
 <ul>

@@ -664,6 +664,20 @@ test('refunds after reporting and all disputes raise an alert', async () => {
   assert.equal(failed.status, 503, 'Stripe must send the event again');
 });
 
+test('a thin event is refused with a message that says why', async () => {
+  const payload = JSON.stringify({ id: 'evt_1', object: 'v2.core.event', type: 'v1.charge.refunded', livemode: false });
+  const send = async (secret) => worker.fetch(new Request('https://pay.example/webhook', {
+    method: 'POST',
+    body: payload,
+    headers: { 'Stripe-Signature': await Stripe.webhooks.generateTestHeaderStringAsync({ payload, secret }) },
+  }), makeEnv());
+  const response = await send(WEBHOOK_SECRET);
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /snapshot/);
+  assert.match(inspect(logs), /webhook_rejected.*snapshot/);
+  assert.equal((await send('whsec_wrong')).status, 400);
+});
+
 test('a disputed order never asks the merchant to approve it', async () => {
   for (const disputeFirst of [true, false]) {
     saveOrder();
@@ -701,6 +715,17 @@ test('alerts are sent by email', async () => {
   assert.equal((await dispute(makeEnv(addresses))).status, 503);
   emailError = null;
   assert.equal((await dispute(makeEnv({ ALERT_EMAIL_TO: 'owner@example.com' }))).status, 503);
+  for (const [key, value] of [
+    ['ALERT_EMAIL_TO', ' '], ['ALERT_EMAIL_TO', 'example.com'], ['ALERT_EMAIL_FROM', '\n'],
+    ['ALERT_EMAIL_FROM', 'Alerts <alerts@example.com>'], ['ALERT_EMAIL_TO', 'a@example.com, b@example.com'],
+  ]) {
+    logs = [];
+    assert.equal((await dispute(makeEnv({ ...addresses, [key]: value }))).status, 503, value);
+    assert.match(inspect(logs), new RegExp(`${key} is not a valid address`));
+  }
+  emails = [];
+  assert.equal((await dispute(makeEnv({ ...addresses, ALERT_EMAIL_TO: ' owner@example.com\r\n' }))).status, 200);
+  assert.equal(emails[0].to, 'owner@example.com');
   const env = makeEnv(addresses);
   delete env.ALERT_EMAIL;
   assert.equal((await dispute(env)).status, 503);

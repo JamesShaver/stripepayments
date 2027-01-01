@@ -515,9 +515,13 @@ async function handleWebhook(request, env) {
   let event;
   try {
     event = await config.stripe.webhooks.constructEventAsync(payload, signature, config.webhookSecret);
-  } catch {
-    logEvent('warn', 'webhook_rejected');
-    throw new HttpError(400, 'Invalid signature');
+  } catch (err) {
+    // Stripe's library also refuses "thin" events here, even when the signature is right.
+    const reason = err instanceof Stripe.errors.StripeSignatureVerificationError
+      ? 'Invalid signature'
+      : 'Unsupported event format. The Stripe webhook must use the snapshot payload style, not thin';
+    logEvent('warn', 'webhook_rejected', { reason });
+    throw new HttpError(400, reason);
   }
 
   const received = jsonResponse({ received: true });
