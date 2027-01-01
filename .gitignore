@@ -16,9 +16,10 @@ node_modules/
 .wrangler
 
 # env
-.env
-.env.production
-.dev.vars
+.env*
+.dev.vars*
+!.env.example
+!.dev.vars.example
 
 # logs
 logs/
@@ -31,3 +32,7 @@ lerna-debug.log*
 
 # misc
 .DS_Store
+ISSUES.md
+
+# your own branding, copied from branding.example.json
+/branding.json

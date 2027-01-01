@@ -1,0 +1,11 @@
+{
+  "businessName": "Example Hosting",
+  "supportUrl": "https://www.example.com/support",
+  "buttonText": "Pay now",
+  "appearance": {
+    "theme": "night",
+    "variables": {
+      "borderRadius": "8px"
+    }
+  }
+}

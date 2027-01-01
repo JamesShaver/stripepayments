@@ -1,0 +1,26 @@
+{
+  "businessName": "Example Hosting",
+  "logoUrl": "https://www.example.com/logo.svg",
+  "supportUrl": "https://www.example.com/support",
+  "buttonText": "Pay now",
+  "pageBackground": "#f6f8fa",
+  "cardBackground": "#ffffff",
+  "headerBackground": "#ffffff",
+  "fonts": [
+    { "cssSrc": "https://fonts.googleapis.com/css2?family=Inter:wght@400;600" }
+  ],
+  "appearance": {
+    "theme": "stripe",
+    "inputs": "spaced",
+    "labels": "auto",
+    "variables": {
+      "colorPrimary": "#5b21b6",
+      "colorText": "#1f2937",
+      "fontFamily": "Inter, system-ui, sans-serif",
+      "borderRadius": "8px"
+    },
+    "rules": {
+      ".Input:focus": { "boxShadow": "0 0 0 2px #5b21b6" }
+    }
+  }
+}
