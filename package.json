@@ -17,6 +17,11 @@
     "@cloudflare/workers-types": "^5.20261024.1",
     "wrangler": "^4.153.0"
   },
+  "overrides": {
+    "miniflare": {
+      "ws": "^8.23.4"
+    }
+  },
   "version": "2.0.2",
   "description": "This repository demonstrates how to integrate Stripe Payments with Cloudflare Workers using KV storage for settings and Worker secrets for keys, and submitting transactions to Resellerclub. It includes both the front-end (payment form with Stripe Elements) and back-end logic (payment intent creation, checksum generation, and form submission).",
   "main": "worker.js",
